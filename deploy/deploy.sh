@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Deploy to a Linux server over SSH, and fetch once an hour from cron.
+# Deploy to a Linux server over SSH, and run deploy/hourly.sh there from cron.
 #
 #   deploy/deploy.sh          (settings come from deploy/deploy.env)
 #
-# Safe to re-run. No sudo: everything lives in ~/weather-data on the server.
+# Safe to re-run. Everything lives in ~/weather-data on the server, except the exported
+# page. Sudo is used only to create that page, if we can't already write to it.
 #   app/        the code; replaced on every deploy
-#   data/       weather.db; never overwritten
+#   data/       weather.db; never replaced by a deploy
 #   node/       our own Node, separate from any system one
 #   .env        settings, rewritten on every deploy
-#   fetch.log   output of the hourly fetch
+#   fetch.log   output of the hourly runs
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,6 +22,7 @@ if [[ ! -f deploy/deploy.env ]]; then
 fi
 source deploy/deploy.env
 : "${DEPLOY_HOST:?set it in deploy/deploy.env}" "${NWS_USER_AGENT:?set it in deploy/deploy.env}"
+: "${EXPORT_PATH:=/var/www/html/weather-export.html}"
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -41,23 +43,18 @@ remote 'for c in curl rsync crontab flock; do
         done
         mkdir -p weather-data/app weather-data/data'
 upload --delete --exclude node_modules --exclude '*.test.ts' \
-  src package.json package-lock.json "$DEPLOY_HOST:weather-data/app/"
-printf 'WEATHER_DB=data/weather.db\nNWS_USER_AGENT="%s"\n' "$NWS_USER_AGENT" |
-  remote 'umask 077; cat > weather-data/.env'
-
-# First deploy only: start from the local history, since NWS can't give it back.
-if [[ -f weather.db ]] && remote '[ ! -e weather-data/data/weather.db ]'; then
-  step "Seeding the server's database from the local weather.db"
-  # VACUUM INTO takes a consistent snapshot, including anything still in the WAL.
-  node -e 'new (require("node:sqlite").DatabaseSync)("weather.db").prepare("VACUUM INTO ?").run(process.argv[1])' "$tmp/weather.db"
-  upload --ignore-existing "$tmp/weather.db" "$DEPLOY_HOST:weather-data/data/"
-fi
+  src deploy/hourly.sh package.json package-lock.json "$DEPLOY_HOST:weather-data/app/"
+remote 'umask 077; cat > weather-data/.env' <<EOF
+WEATHER_DB=data/weather.db
+WEATHER_EXPORT="$EXPORT_PATH"
+NWS_USER_AGENT="$NWS_USER_AGENT"
+EOF
 
 step "Installing on the server"
-remote bash -s -- "$NODE_VERSION" <<'REMOTE'
+remote bash -s -- "$NODE_VERSION" "$EXPORT_PATH" <<'REMOTE'
 set -euo pipefail
 cd ~/weather-data
-version=$1
+version=$1 export_path=$2
 
 case $(uname -m) in
   x86_64) arch=x64 ;;
@@ -83,11 +80,21 @@ ln -sfn "$name" node
 export PATH=$PWD/node/bin:$PATH
 (cd app && npm ci --omit=dev --no-fund --no-audit --no-update-notifier)
 
-# When this becomes a long-running server, replace the cron entry with a systemd service.
-fetch='flock -n data/.fetch.lock node/bin/node --env-file=.env app/src/main.ts fetch'
-echo "running a first fetch"
-eval "$fetch"
+if [[ ! -w $export_path ]]; then
+  sudo -n touch "$export_path"
+  sudo -n chown "$(id -un)" "$export_path"
+fi
 
+if [[ -e data/weather.db ]]; then
+  echo "running the hourly job once"
+  app/hourly.sh
+  node/bin/node --env-file=.env app/src/main.ts status
+else
+  echo "no database yet. Choose stations to track by running this on the server:"
+  echo "  cd ~/weather-data && node/bin/node --env-file=.env app/src/main.ts add KSEA"
+fi
+
+# When this becomes a long-running server, replace the cron entry with a systemd service.
 # Replace our own cron line and keep everyone else's. "no crontab" is fine, but on any
 # other error stop, rather than risk writing back an incomplete crontab.
 marker='# weather-data: hourly fetch'
@@ -97,10 +104,9 @@ if ! current=$(LC_ALL=C crontab -l 2>&1); then
 fi
 {
   grep -vF "$marker" <<<"$current" | sed '/./,$!d' || true
-  echo "17 * * * * cd ~/weather-data && { date -Is; $fetch; } >> fetch.log 2>&1 $marker"
+  echo "17 * * * * ~/weather-data/app/hourly.sh >> ~/weather-data/fetch.log 2>&1 $marker"
 } | crontab -
 echo "cron: $(crontab -l | grep -F "$marker")"
 REMOTE
 
 step "Deployed"
-remote 'cd weather-data && node/bin/node --env-file=.env app/src/main.ts status'

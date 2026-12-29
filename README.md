@@ -51,7 +51,8 @@ Rerun it after a `fetch` to refresh the file.
   in `raw_json`, so you can extract more fields later without re-fetching.
   All timestamps are UTC ISO-8601 text.
 
-Config: `--db` / `WEATHER_DB` (default `weather.db`), `--user-agent` / `NWS_USER_AGENT`,
+Config: `--db` / `WEATHER_DB` (default `weather.db`), `export --output` / `WEATHER_EXPORT`,
+`--user-agent` / `NWS_USER_AGENT`,
 `--base-url` / `NWS_BASE_URL`.
 
 ## Deploying
@@ -62,12 +63,14 @@ deploy/deploy.sh
 ```
 
 Copies the code to `~/weather-data` on the server over SSH, installs a private copy of
-Node there, and adds a cron entry that runs `fetch` hourly. It needs no sudo, and is safe
-to re-run after any change. The first deploy seeds the server with your local
-`weather.db`; later ones never touch the server's data.
+Node there, and adds a cron entry that runs `deploy/hourly.sh`: fetch new observations,
+then export the page to `/var/www/html/weather-export.html` (change it with `EXPORT_PATH`).
+It's safe to re-run after any change, and never replaces the server's database.
+
+A new server starts with no stations, so the first deploy prints the command to add one.
 
 ```sh
-ssh <host> tail weather-data/fetch.log   # check on the hourly fetch
+ssh <host> tail weather-data/fetch.log   # check on the hourly runs
 ```
 
 ## Development

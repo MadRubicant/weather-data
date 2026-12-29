@@ -105,7 +105,9 @@ program
 program
   .command("export")
   .description("write a self-contained HTML page for exploring the data")
-  .option("-o, --output <path>", "output file", "weather-export.html")
+  .addOption(
+    new Option("-o, --output <path>", "output file").env("WEATHER_EXPORT").default("weather-export.html"),
+  )
   .action(({ output }: { output: string }) => {
     const html = renderHtml(openExisting(), basename(globals().db));
     writeFileSync(output, html);
