@@ -1,7 +1,7 @@
 # weather-data
 
 Pulls station observations from the National Weather Service API
-(<https://api.weather.gov>, free, no key) into a local SQLite file. Later, water and
+(<https://api.weather.gov>, free, no key) into a database. Later, water and
 power data can go in the same database and join on time.
 
 ## This is an LLM-generated file
@@ -13,7 +13,7 @@ and [pnpm](https://pnpm.io).
 
 ```sh
 pnpm install
-export NWS_USER_AGENT="weather-data (you@example.com)"   # NWS asks for contact info
+cp .env.example .env   # then fill it in
 ```
 
 ## Usage
@@ -44,15 +44,30 @@ This writes one self-contained HTML file (no internet needed) with:
 
 Rerun it after a `fetch` to refresh the file.
 
+## Environments
+
+The code is the same everywhere; only the settings differ. `DATABASE_URL` picks the
+database: a file path means SQLite, and a `postgres://` URL means Postgres.
+
+| | Settings | Database |
+|---|---|---|
+| Development | `.env` | SQLite, `weather.db` |
+| Production | `deploy/deploy.env` | Postgres on the server |
+
+Tables are created and upgraded automatically. Each database has its own migrations, so a
+schema change goes in both `src/db/sqlite.ts` and `src/db/postgres.ts`. The storage tests
+run against both; for Postgres they use [PGlite](https://pglite.dev), so there's no server
+to install.
+
 ## Data
 
 - `stations`: one row per tracked station.
 - `observations`: one row per `(station_id, observed_at)`. The common fields are
   pulled out into columns in SI units (°C, km/h, Pa, m, mm). The full payload is kept
   in `raw_json`, so you can extract more fields later without re-fetching.
-  All timestamps are UTC ISO-8601 text.
+  Timestamps are UTC: ISO-8601 text in SQLite, `timestamptz` in Postgres.
 
-Config: `--db` / `WEATHER_DB` (default `weather.db`), `export --output` / `WEATHER_EXPORT`,
+Config: `--db` / `DATABASE_URL` (default `weather.db`), `export --output` / `WEATHER_EXPORT`,
 `--user-agent` / `NWS_USER_AGENT`,
 `--base-url` / `NWS_BASE_URL`.
 
@@ -68,10 +83,28 @@ Node there, and adds a cron entry that runs `deploy/hourly.sh`: fetch new observ
 then export the page to `/var/www/html/weather-export.html` (change it with `EXPORT_PATH`).
 It's safe to re-run after any change, and never replaces the server's database.
 
-A new server starts with no stations, so the first deploy prints the command to add one.
+### Setting up a new server
+
+On Ubuntu, install Postgres and create the database, once. `ubuntu` is the Linux user that
+the app runs as; Postgres recognizes it, so there's no password.
 
 ```sh
-ssh <host> tail weather-data/fetch.log   # check on the hourly runs
+sudo apt install postgresql
+sudo -u postgres createuser ubuntu
+sudo -u postgres createdb --owner ubuntu weather
+```
+
+Then deploy. A new server starts with no stations, so add one there:
+
+```sh
+ssh <host> 'cd weather-data && node/bin/node app/src/main.ts add KSEA'
+```
+
+### Checking on it
+
+```sh
+ssh <host> tail weather-data/fetch.log   # the hourly runs
+ssh -t <host> psql weather               # query the database
 ```
 
 ## Development
@@ -82,6 +115,6 @@ pnpm test
 ```
 
 - `src/nws.ts`: API client; responses are validated with zod.
-- `src/db.ts`: storage, and the only file that knows about SQLite.
+- `src/db/`: storage, with one file per database behind a shared interface.
 - `src/export.ts`, `src/export-template.html`: the HTML page.
 - `src/main.ts`: the CLI.

@@ -6,7 +6,7 @@
 # Safe to re-run. Everything lives in ~/weather-data on the server, except the exported
 # page. Sudo is used only to create that page, if we can't already write to it.
 #   app/        the code; replaced on every deploy
-#   data/       weather.db; never replaced by a deploy
+#   data/       weather.db, unless DATABASE_URL points elsewhere; never replaced by a deploy
 #   node/       our own Node, separate from any system one
 #   .env        settings, rewritten on every deploy
 #   fetch.log   output of the hourly runs
@@ -22,7 +22,7 @@ if [[ ! -f deploy/deploy.env ]]; then
 fi
 source deploy/deploy.env
 : "${DEPLOY_HOST:?set it in deploy/deploy.env}" "${NWS_USER_AGENT:?set it in deploy/deploy.env}"
-: "${EXPORT_PATH:=/var/www/html/weather-export.html}"
+: "${EXPORT_PATH:=/var/www/html/weather-export.html}" "${DATABASE_URL:=data/weather.db}"
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -45,7 +45,7 @@ remote 'for c in curl rsync crontab flock; do
 upload --delete --exclude node_modules --exclude '*.test.ts' \
   src deploy/hourly.sh package.json pnpm-lock.yaml "$DEPLOY_HOST:weather-data/app/"
 remote 'umask 077; cat > weather-data/.env' <<EOF
-WEATHER_DB=data/weather.db
+DATABASE_URL="$DATABASE_URL"
 WEATHER_EXPORT="$EXPORT_PATH"
 NWS_USER_AGENT="$NWS_USER_AGENT"
 EOF
@@ -90,14 +90,9 @@ if [[ ! -w $export_path ]]; then
   sudo -n chown "$(id -un)" "$export_path"
 fi
 
-if [[ -e data/weather.db ]]; then
-  echo "running the hourly job once"
-  app/hourly.sh
-  node/bin/node --env-file=.env app/src/main.ts status
-else
-  echo "no database yet. Choose stations to track by running this on the server:"
-  echo "  cd ~/weather-data && node/bin/node --env-file=.env app/src/main.ts add KSEA"
-fi
+echo "running the hourly job once"
+app/hourly.sh
+node/bin/node app/src/main.ts status
 
 # When this becomes a long-running server, replace the cron entry with a systemd service.
 # Replace our own cron line and keep everyone else's. "no crontab" is fine, but on any

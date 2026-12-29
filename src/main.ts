@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { existsSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
 import { Command, InvalidArgumentError, Option } from "commander";
-import { Db } from "./db.ts";
+import { describeDb, openDb, type Db } from "./db/index.ts";
 import { renderHtml } from "./export.ts";
 import { DEFAULT_BASE_URL, NwsClient, isoSeconds } from "./nws.ts";
 
 const HOUR = 3_600_000;
+
+// Each environment keeps its settings in a .env file (see .env.example).
+// Variables that are already set win over the file.
+if (existsSync(".env")) process.loadEnvFile(".env");
 
 function number(value: string): number {
   const n = Number(value);
@@ -15,8 +18,10 @@ function number(value: string): number {
 }
 
 const program = new Command("weather-data")
-  .description("Pull weather observations from the National Weather Service into SQLite.")
-  .addOption(new Option("--db <path>", "SQLite database file").env("WEATHER_DB").default("weather.db"))
+  .description("Pull weather observations from the National Weather Service into a database.")
+  .addOption(
+    new Option("--db <url>", "SQLite file, or a postgres:// URL").env("DATABASE_URL").default("weather.db"),
+  )
   .addOption(
     new Option("--user-agent <text>", 'sent to NWS, who ask for contact info, e.g. "weather-data (you@example.com)"')
       .env("NWS_USER_AGENT")
@@ -28,11 +33,14 @@ const program = new Command("weather-data")
 const globals = () => program.opts<{ db: string; userAgent: string; baseUrl: string }>();
 const client = () => new NwsClient(globals());
 
-/** Opens the database for commands that only read it. */
-function openExisting(): Db {
-  const path = globals().db;
-  if (!existsSync(path)) throw new Error(`${path} not found: run \`add <STATION>\` first`);
-  return new Db(path, { readOnly: true });
+/** Opens the configured database, and closes it afterwards. */
+async function withDb(fn: (db: Db) => Promise<void>) {
+  const db = await openDb(globals().db);
+  try {
+    await fn(db);
+  } finally {
+    await db.close();
+  }
 }
 
 /** Looks up stations and starts tracking them; returns their canonical ids. */
@@ -40,7 +48,7 @@ async function track(db: Db, nws: NwsClient, ids: string[]): Promise<string[]> {
   const tracked = [];
   for (const id of ids) {
     const s = await nws.station(id.toUpperCase());
-    db.upsertStation(s);
+    await db.upsertStation(s);
     console.log(`tracking ${s.id} (${s.name})`);
     tracked.push(s.id);
   }
@@ -64,43 +72,47 @@ program
   .command("add")
   .description("start tracking stations, e.g. KSEA KBFI")
   .argument("<stations...>")
-  .action(async (ids: string[]) => {
-    await track(new Db(globals().db), client(), ids);
-  });
+  .action((ids: string[]) =>
+    withDb(async (db) => {
+      await track(db, client(), ids);
+    }),
+  );
 
 program
   .command("fetch")
   .description("fetch new observations for tracked stations, or just the ones named")
   .argument("[stations...]")
   .option("--backfill-days <n>", "how far back to go for a station with no data yet (NWS keeps ~7)", number, 7)
-  .action(async (named: string[], { backfillDays }: { backfillDays: number }) => {
-    const db = new Db(globals().db);
-    const nws = client();
-    const ids = named.length ? await track(db, nws, named) : db.stations().map((s) => s.id);
-    if (ids.length === 0) {
-      throw new Error("no stations tracked yet: run `add <STATION>` or `find <LAT> <LON>` first");
-    }
-    for (const id of ids) {
-      // Re-fetch a little overlap so late or revised observations get picked up.
-      const latest = db.latestObservation(id);
-      const since = new Date(latest ? latest.getTime() - 3 * HOUR : Date.now() - backfillDays * 24 * HOUR);
-      const observations = await nws.observationsSince(id, since);
-      db.upsertObservations(id, observations);
-      console.log(`${id}: ${observations.length} observations since ${isoSeconds(since)}`);
-    }
-  });
+  .action((named: string[], { backfillDays }: { backfillDays: number }) =>
+    withDb(async (db) => {
+      const nws = client();
+      const ids = named.length ? await track(db, nws, named) : (await db.stations()).map((s) => s.id);
+      // Not an error: a newly deployed server has no stations yet.
+      if (ids.length === 0) console.log("no stations tracked yet: start with `add <STATION>`, e.g. `add KSEA`");
+      for (const id of ids) {
+        // Re-fetch a little overlap so late or revised observations get picked up.
+        const latest = await db.latestObservation(id);
+        const since = new Date(latest ? latest.getTime() - 3 * HOUR : Date.now() - backfillDays * 24 * HOUR);
+        const observations = await nws.observationsSince(id, since);
+        await db.upsertObservations(id, observations);
+        console.log(`${id}: ${observations.length} observations since ${isoSeconds(since)}`);
+      }
+    }),
+  );
 
 program
   .command("status")
   .description("show what's in the database")
-  .action(() => {
-    const line = (id: string, name: string, n: string, first: string, last: string) =>
-      console.log(id.padEnd(6), name.slice(0, 45).padEnd(45), n.padStart(7), "", first.padEnd(20), "", last);
-    line("id", "name", "obs", "first", "last");
-    for (const s of openExisting().summary()) {
-      line(s.id, s.name, String(s.count), s.first ?? "", s.last ?? "");
-    }
-  });
+  .action(() =>
+    withDb(async (db) => {
+      const line = (id: string, name: string, n: string, first: string, last: string) =>
+        console.log(id.padEnd(6), name.slice(0, 45).padEnd(45), n.padStart(7), "", first.padEnd(20), "", last);
+      const time = (d: Date | null) => (d ? isoSeconds(d) : "");
+      console.log(`database: ${describeDb(globals().db)}`);
+      line("id", "name", "obs", "first", "last");
+      for (const s of await db.summary()) line(s.id, s.name, String(s.count), time(s.first), time(s.last));
+    }),
+  );
 
 program
   .command("export")
@@ -108,11 +120,13 @@ program
   .addOption(
     new Option("-o, --output <path>", "output file").env("WEATHER_EXPORT").default("weather-export.html"),
   )
-  .action(({ output }: { output: string }) => {
-    const html = renderHtml(openExisting(), basename(globals().db));
-    writeFileSync(output, html);
-    console.log(`wrote ${output} (${Math.round(Buffer.byteLength(html) / 1024)} KB)`);
-  });
+  .action(({ output }: { output: string }) =>
+    withDb(async (db) => {
+      const html = await renderHtml(db, describeDb(globals().db));
+      writeFileSync(output, html);
+      console.log(`wrote ${output} (${Math.round(Buffer.byteLength(html) / 1024)} KB)`);
+    }),
+  );
 
 try {
   await program.parseAsync();

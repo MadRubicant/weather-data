@@ -9,6 +9,6 @@ date -Is
 exec 9>data/.fetch.lock
 flock -w 60 9 || { echo "error: another run is still going" >&2; exit 1; }
 
-weather() { node/bin/node --env-file=.env app/src/main.ts "$@"; }
+weather() { node/bin/node app/src/main.ts "$@"; }
 weather fetch
 weather export
