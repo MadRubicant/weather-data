@@ -8,10 +8,11 @@ power data can go in the same database and join on time.
 
 ## Setup
 
-Needs Node 24 or newer, which runs the TypeScript directly (there's no build step).
+Needs Node 24 or newer, which runs the TypeScript directly (there's no build step),
+and [pnpm](https://pnpm.io).
 
 ```sh
-npm install
+pnpm install
 export NWS_USER_AGENT="weather-data (you@example.com)"   # NWS asks for contact info
 ```
 
@@ -76,8 +77,8 @@ ssh <host> tail weather-data/fetch.log   # check on the hourly runs
 ## Development
 
 ```sh
-npm run check   # type-check
-npm test
+pnpm check   # type-check
+pnpm test
 ```
 
 - `src/nws.ts`: API client; responses are validated with zod.

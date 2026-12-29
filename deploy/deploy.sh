@@ -34,8 +34,8 @@ remote() { ssh "${ssh_opts[@]}" "$DEPLOY_HOST" "$@"; }
 upload() { rsync -az -e "ssh ${ssh_opts[*]}" "$@"; }
 
 step "Checking the code"
-npm run --silent check
-npm test --silent >"$tmp/test.log" 2>&1 || { cat "$tmp/test.log"; exit 1; }
+pnpm --silent check
+pnpm --silent test >"$tmp/test.log" 2>&1 || { cat "$tmp/test.log"; exit 1; }
 
 step "Uploading $(git describe --always --dirty) to $DEPLOY_HOST"
 remote 'for c in curl rsync crontab flock; do
@@ -43,7 +43,7 @@ remote 'for c in curl rsync crontab flock; do
         done
         mkdir -p weather-data/app weather-data/data'
 upload --delete --exclude node_modules --exclude '*.test.ts' \
-  src deploy/hourly.sh package.json package-lock.json "$DEPLOY_HOST:weather-data/app/"
+  src deploy/hourly.sh package.json pnpm-lock.yaml "$DEPLOY_HOST:weather-data/app/"
 remote 'umask 077; cat > weather-data/.env' <<EOF
 WEATHER_DB=data/weather.db
 WEATHER_EXPORT="$EXPORT_PATH"
@@ -78,7 +78,12 @@ fi
 ln -sfn "$name" node
 
 export PATH=$PWD/node/bin:$PATH
-(cd app && npm ci --omit=dev --no-fund --no-audit --no-update-notifier)
+# npx fetches the pnpm version pinned in package.json. CI=true means never prompt.
+(
+  cd app
+  pnpm=$(node -p 'require("./package.json").packageManager')
+  CI=true npx --yes "$pnpm" install --prod --frozen-lockfile
+)
 
 if [[ ! -w $export_path ]]; then
   sudo -n touch "$export_path"
