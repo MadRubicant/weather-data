@@ -51,6 +51,7 @@ It isn't deployed yet.
 
 | Route | Returns |
 |---|---|
+| `GET /` | the dashboard: the last 7 days, for up to five stations |
 | `GET /api/weather/stations` | tracked stations, and the dates each has data for |
 | `GET /api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-29` | one station's observations |
 | `GET /healthz` | whether the server can reach its database |
@@ -137,6 +138,7 @@ pnpm test
 
 - `src/nws.ts`: API client; responses are validated with zod.
 - `src/db/`: storage, with one file per database behind a shared interface.
-- `src/export.ts`, `src/export-template.html`: the HTML page.
+- `src/web/index.html`: the dashboard, which loads its data from the API.
+- `src/export.ts`, `src/export-template.html`: the older self-contained page. The live site uses it until the web server is deployed.
 - `src/server.ts`, `src/api/`: the web server, with one file per data source in `api/`.
 - `src/main.ts`: the CLI.

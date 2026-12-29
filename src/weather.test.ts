@@ -274,6 +274,13 @@ test("API explains bad requests", async () => {
   assert.equal((await createApp(db).request("/nope")).status, 404);
 });
 
+test("serves the page", async () => {
+  const res = await createApp(new SqliteDb(":memory:")).request("/");
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type")!, /text\/html/);
+  assert.match(await res.text(), /<title>Weather observations<\/title>/);
+});
+
 test("a database failure is a 500 that doesn't leak details", async (t) => {
   t.mock.method(console, "error", () => {});
   const db = new SqliteDb(":memory:");
