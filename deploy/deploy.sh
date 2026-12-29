@@ -6,7 +6,8 @@
 # Safe to re-run. Everything lives in ~/weather-data on the server, except the service
 # definition, which is what sudo is needed for.
 #   app/        the code; replaced on every deploy
-#   data/       weather.db, unless DATABASE_URL points elsewhere; never replaced by a deploy
+#   data/       raw API payloads, and weather.db unless DATABASE_URL points elsewhere;
+#               never replaced by a deploy
 #   node/       our own Node, separate from any system one
 #   .env        settings, rewritten on every deploy
 set -euo pipefail

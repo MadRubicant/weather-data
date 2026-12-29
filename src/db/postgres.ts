@@ -2,10 +2,13 @@
 
 import pg from "pg";
 import type { Observation, Station } from "../nws.ts";
+import type { RawArchive } from "../raw.ts";
 import {
   INSERT_COLUMNS,
-  MEASUREMENTS,
   MEASUREMENT_COLUMNS,
+  archiveRawJson,
+  changedObservations,
+  observationValues,
   type Db,
   type ObservationRow,
   type StationSummary,
@@ -16,7 +19,7 @@ import {
  * Each entry upgrades the schema by one version. Append new ones; never edit old ones.
  * Schema changes usually need a matching migration in sqlite.ts.
  */
-const MIGRATIONS = [
+export const MIGRATIONS: (string | ((client: Queryable, archive: RawArchive) => Promise<void>))[] = [
   `
     CREATE TABLE stations (
         station_id   text PRIMARY KEY,
@@ -53,6 +56,29 @@ const MIGRATIONS = [
     CREATE INDEX observations_time ON observations(observed_at);
   `,
   `ALTER TABLE stations ADD COLUMN last_fetched_at timestamptz;`,
+  // Move raw_json to the raw archive, and extract the parts we use.
+  async (client, archive) => {
+    await client.query(`
+      ALTER TABLE observations
+        ADD COLUMN metar_text      text,
+        ADD COLUMN cloud_layers    jsonb,  -- [{ amount, base_m }]
+        ADD COLUMN present_weather jsonb,  -- as in the API
+        ADD COLUMN raw_hash        bytea   -- see raw.ts
+    `);
+    const { rows } = await client.query("SELECT station_id, observed_at, fetched_at, raw_json AS raw FROM observations");
+    const payloads = rows as { station_id: string; observed_at: Date; fetched_at: Date; raw: unknown }[];
+    const archived = archiveRawJson(payloads, archive);
+    // Dropped before the updates, so that the rows they rewrite no longer contain it.
+    await client.query("ALTER TABLE observations DROP COLUMN raw_json");
+    for (const { row, extra, hash } of archived) {
+      await client.query(
+        `UPDATE observations SET metar_text = $1, cloud_layers = $2, present_weather = $3, raw_hash = $4
+         WHERE station_id = $5 AND observed_at = $6`,
+        [...extra, Buffer.from(hash, "hex"), row.station_id, row.observed_at],
+      );
+    }
+    await client.query("ALTER TABLE observations ALTER COLUMN raw_hash SET NOT NULL");
+  },
 ];
 
 // Any fixed number works; it only has to be the same in every process that migrates.
@@ -69,12 +95,14 @@ export interface PgPool extends Queryable {
 
 export class PostgresDb implements Db {
   readonly #pool: PgPool;
+  readonly #archive: RawArchive;
 
-  private constructor(pool: PgPool) {
+  private constructor(pool: PgPool, archive: RawArchive) {
     this.#pool = pool;
+    this.#archive = archive;
   }
 
-  static async connect(url: string): Promise<PostgresDb> {
+  static async connect(url: string, archive: RawArchive): Promise<PostgresDb> {
     const pool = new pg.Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 10_000 });
     // Without a listener, losing an idle connection (say, Postgres restarts) would crash us.
     // The pool replaces it on the next query.
@@ -85,12 +113,12 @@ export class PostgresDb implements Db {
       await pool.end();
       throw new Error("could not connect to Postgres", { cause: e });
     }
-    return PostgresDb.fromPool(pool);
+    return PostgresDb.fromPool(pool, archive);
   }
 
   /** Takes ownership of the pool, and migrates the schema. */
-  static async fromPool(pool: PgPool): Promise<PostgresDb> {
-    const db = new PostgresDb(pool);
+  static async fromPool(pool: PgPool, archive: RawArchive): Promise<PostgresDb> {
+    const db = new PostgresDb(pool, archive);
     try {
       await db.#migrate();
     } catch (e) {
@@ -138,9 +166,10 @@ export class PostgresDb implements Db {
       }
       const current = await client.query("SELECT coalesce(max(version), 0) AS version FROM schema_migrations");
       const { version } = current.rows[0] as { version: number };
-      for (const [i, sql] of MIGRATIONS.entries()) {
+      for (const [i, migration] of MIGRATIONS.entries()) {
         if (i < version) continue;
-        await client.query(sql);
+        if (typeof migration === "string") await client.query(migration);
+        else await migration(client, this.#archive);
         await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
       }
     });
@@ -173,24 +202,38 @@ export class PostgresDb implements Db {
     return row!.latest;
   }
 
-  async upsertObservations(stationId: string, observations: Observation[]) {
-    const updates = INSERT_COLUMNS.slice(2).map((c) => `${c} = excluded.${c}`);
+  async upsertObservations(stationId: string, observations: Observation[], fetchedAt = new Date()) {
     const sql = `INSERT INTO observations (${INSERT_COLUMNS.join(", ")})
        VALUES (${INSERT_COLUMNS.map((_, i) => `$${i + 1}`).join(", ")})
        ON CONFLICT (station_id, observed_at) DO UPDATE SET
-         ${updates.join(", ")}, fetched_at = now()`;
+         ${INSERT_COLUMNS.slice(2).map((c) => `${c} = excluded.${c}`).join(", ")}`;
+    let count = 0;
     await this.#transaction(async (client) => {
-      for (const o of observations) {
+      const times = observations.map((o) => o.timestamp).sort((a, b) => a.getTime() - b.getTime());
+      const { rows } = await client.query(
+        `SELECT observed_at, raw_hash FROM observations
+         WHERE station_id = $1 AND observed_at BETWEEN $2 AND $3`,
+        [stationId, times[0] ?? null, times.at(-1) ?? null],
+      );
+      const stored = rows as { observed_at: Date; raw_hash: Uint8Array }[];
+      const changed = changedObservations(
+        observations,
+        new Map(stored.map((r) => [r.observed_at.getTime(), Buffer.from(r.raw_hash).toString("hex")])),
+      );
+      count = changed.length;
+      this.#archive.append(changed.map((o) => o.raw), fetchedAt);
+      for (const o of changed) {
         await client.query(sql, [
           stationId,
           o.timestamp,
-          o.textDescription || null,
-          ...MEASUREMENT_COLUMNS.map((c) => o[MEASUREMENTS[c]]),
-          JSON.stringify(o.raw),
+          ...observationValues(o),
+          Buffer.from(o.hash, "hex"),
+          fetchedAt,
         ]);
       }
-      await client.query("UPDATE stations SET last_fetched_at = now() WHERE station_id = $1", [stationId]);
+      await client.query("UPDATE stations SET last_fetched_at = $1 WHERE station_id = $2", [fetchedAt, stationId]);
     });
+    return count;
   }
 
   async oldestFetch() {

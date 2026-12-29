@@ -1,14 +1,26 @@
 import assert from "node:assert/strict";
+import { appendFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
-import { test, type TestContext } from "node:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test, type TestContext } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { MEASUREMENTS, MEASUREMENT_COLUMNS, describeDb, openDb, type Db } from "./db/index.ts";
-import { PostgresDb, type PgPool } from "./db/postgres.ts";
-import { SqliteDb } from "./db/sqlite.ts";
+import { MIGRATIONS as POSTGRES_MIGRATIONS, PostgresDb, type PgPool } from "./db/postgres.ts";
+import { MIGRATIONS as SQLITE_MIGRATIONS, SqliteDb } from "./db/sqlite.ts";
 import { keepFresh } from "./ingest.ts";
 import { NwsClient, type Observation, type Station } from "./nws.ts";
+import { RawArchive, rawHash } from "./raw.ts";
 import { createApp } from "./server.ts";
+
+const scratch = mkdtempSync(join(tmpdir(), "weather-test-"));
+after(() => rmSync(scratch, { recursive: true }));
+const tempDir = () => mkdtempSync(join(scratch, "raw-"));
+
+/** An empty in-memory database, with a throwaway raw archive. */
+const memoryDb = (archive = new RawArchive(tempDir())) => new SqliteDb(":memory:", archive);
 
 /** A client pointed at a fake local NWS server. */
 async function fakeNws(t: TestContext, handler: RequestListener) {
@@ -69,9 +81,9 @@ function pglitePool(lite = new PGlite()): PgPool {
   return { query, connect: async () => ({ query, release() {} }), end: async () => {} };
 }
 
-const backends: Record<string, () => Promise<Db>> = {
-  sqlite: async () => new SqliteDb(":memory:"),
-  postgres: () => PostgresDb.fromPool(pglitePool()),
+const backends: Record<string, (archive?: RawArchive) => Promise<Db>> = {
+  sqlite: async (archive) => memoryDb(archive),
+  postgres: (archive = new RawArchive(tempDir())) => PostgresDb.fromPool(pglitePool(), archive),
 };
 
 function observation(timestamp: string, fields: Partial<Observation> = {}): Observation {
@@ -92,7 +104,10 @@ function observation(timestamp: string, fields: Partial<Observation> = {}): Obse
     precipitationLast6Hours: null,
     windChill: null,
     heatIndex: null,
-    raw: { timestamp },
+    rawMessage: null,
+    cloudLayers: [],
+    presentWeather: [],
+    raw: { timestamp, ...fields },
     ...fields,
   };
 }
@@ -130,9 +145,39 @@ for (const [name, open] of Object.entries(backends)) {
   test(`${name}: a failed batch stores nothing`, async () => {
     const db = await open();
     await db.upsertStation(KSEA);
-    const bad = observation("2026-12-01T01:00:00Z", { raw: undefined }); // raw_json is NOT NULL
+    const bad = { ...observation("2026-12-01T01:00:00Z"), timestamp: new Date(NaN) };
     await assert.rejects(db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z"), bad]));
     assert.equal((await db.observations("KSEA")).length, 0);
+  });
+
+  test(`${name}: archives each payload once, and again if NWS revises it`, async () => {
+    const archive = new RawArchive(tempDir());
+    const db = await open(archive);
+    await db.upsertStation(KSEA);
+    const day1 = new Date("2026-12-01T23:30:00Z"), day2 = new Date("2026-12-02T00:30:00Z");
+    const a = observation("2026-12-01T22:00:00Z", { temperature: 1 });
+    const b = observation("2026-12-01T23:00:00Z", { temperature: 2 });
+    const revised = observation("2026-12-01T23:00:00Z", { temperature: 3 });
+    const c = observation("2026-12-02T00:00:00Z", { temperature: 4 });
+
+    assert.equal(await db.upsertObservations("KSEA", [b, a], day1), 2);
+    assert.equal(await db.upsertObservations("KSEA", [b, a], day1), 0); // unchanged
+    assert.equal(await db.upsertObservations("KSEA", [c, revised, a], day2), 2);
+    assert.equal(await db.upsertObservations("KSEA", [], day2), 0);
+
+    assert.deepEqual(archive.readDay(day1), [b.raw, a.raw]);
+    assert.deepEqual(archive.readDay(day2), [c.raw, revised.raw]);
+    assert.deepEqual((await db.observations("KSEA")).map((r) => r.temperature_c), [1, 3, 4]);
+  });
+
+  test(`${name}: stores nothing if the payloads can't be archived`, async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, "nws"), ""); // a file where the archive's folder should be
+    const db = await open(new RawArchive(dir));
+    await db.upsertStation(KSEA);
+    await assert.rejects(db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z")]));
+    assert.equal((await db.observations("KSEA")).length, 0);
+    assert.equal(await db.oldestFetch(), null);
   });
 
   test(`${name}: knows when the least recently fetched station was fetched`, async () => {
@@ -150,6 +195,110 @@ for (const [name, open] of Object.entries(backends)) {
     assert.ok(await db.oldestFetch());
   });
 }
+
+// ---- Raw archive ---------------------------------------------------------------
+
+test("archive files are compressed once their day is over, and stay readable", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const dir = tempDir(), files = () => readdirSync(join(dir, "nws")).sort();
+  const archive = new RawArchive(dir);
+  const day1 = new Date("2026-12-01T12:00:00Z"), day2 = new Date("2026-12-02T12:00:00Z");
+  await archive.compressFinished(day2); // nothing there yet
+  archive.append([{ n: 1 }, { n: 2 }], day1);
+  archive.append([{ n: 3 }], day2);
+
+  await archive.compressFinished(new Date("2026-12-02T00:30:00Z")); // too soon after midnight
+  assert.deepEqual(files(), ["2026-12-01.jsonl", "2026-12-02.jsonl"]);
+  await archive.compressFinished(day2);
+  assert.deepEqual(files(), ["2026-12-01.jsonl.gz", "2026-12-02.jsonl"]);
+  assert.deepEqual(archive.readDay(day1), [{ n: 1 }, { n: 2 }]);
+
+  archive.append([{ n: 4 }], day1); // a late write is added to the compressed file
+  assert.deepEqual(archive.readDay(day1), [{ n: 1 }, { n: 2 }, { n: 4 }]);
+  await archive.compressFinished(day2);
+  assert.deepEqual(files(), ["2026-12-01.jsonl.gz", "2026-12-02.jsonl"]);
+  assert.deepEqual(archive.readDay(day1), [{ n: 1 }, { n: 2 }, { n: 4 }]);
+});
+
+test("a line cut short by a crash doesn't damage the ones after it", () => {
+  const dir = tempDir(), archive = new RawArchive(dir), day = new Date("2026-12-01T12:00:00Z");
+  archive.append([{ n: 1 }], day);
+  appendFileSync(join(dir, "nws/2026-12-01.jsonl"), '{"n":');
+  archive.append([{ n: 2 }], day);
+  assert.deepEqual(archive.readDay(day), [{ n: 1 }, { n: 2 }]);
+});
+
+/** Real payloads, cut down: one from a METAR, one from in between. */
+const PAYLOADS = [
+  {
+    stationId: "KSEA",
+    timestamp: "2026-12-01T00:53:00+00:00",
+    rawMessage: "KSEA 010053Z 10012KT",
+    temperature: { unitCode: "wmoUnit:degC", value: 8.9 },
+    cloudLayers: [{ base: { unitCode: "wmoUnit:m", value: 609.6 }, amount: "FEW" }],
+    presentWeather: [{ intensity: "light", modifier: null, weather: "rain", rawString: "-RA" }],
+  },
+  { stationId: "KSEA", timestamp: "2026-12-01T00:55:00+00:00", rawMessage: "", cloudLayers: [], presentWeather: [] },
+];
+const EXTRAS = [
+  ["KSEA 010053Z 10012KT", [{ amount: "FEW", base_m: 609.6 }], PAYLOADS[0]!.presentWeather, rawHash(PAYLOADS[0])],
+  [null, null, null, rawHash(PAYLOADS[1])],
+];
+const SELECT_EXTRAS = "SELECT metar_text, cloud_layers, present_weather, raw_hash FROM observations ORDER BY observed_at";
+const asExtras = (rows: unknown[]) =>
+  (rows as Record<string, unknown>[]).map((r) => [
+    r.metar_text,
+    ...[r.cloud_layers, r.present_weather].map((v) => (typeof v === "string" ? JSON.parse(v) : v)),
+    Buffer.from(r.raw_hash as Uint8Array).toString("hex"),
+  ]);
+
+/** The schema before raw_json moved out, with PAYLOADS fetched on two different days. */
+const OLD_ROWS = `
+  INSERT INTO stations (station_id, name) VALUES ('KSEA', 'Sea-Tac');
+  ${PAYLOADS.map((p, i) => `INSERT INTO observations (station_id, observed_at, raw_json, fetched_at)
+    VALUES ('KSEA', '${p.timestamp.replace("+00:00", "Z")}', '${JSON.stringify(p)}', '2026-12-0${i + 1}T01:00:00Z');`).join("")}
+`;
+const checkArchive = (archive: RawArchive) =>
+  PAYLOADS.forEach((p, i) => assert.deepEqual(archive.readDay(new Date(`2026-12-0${i + 1}T01:00:00Z`)), [p]));
+
+test("sqlite: upgrading moves raw_json into the archive", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const path = join(tempDir(), "old.db"), old = new DatabaseSync(path);
+  for (const sql of SQLITE_MIGRATIONS.slice(0, 2)) old.exec(sql as string);
+  old.exec(`PRAGMA user_version = 2; ${OLD_ROWS}`);
+  old.close();
+
+  // If the archive can't be written, nothing is lost and it can be retried.
+  const blocked = tempDir();
+  writeFileSync(join(blocked, "nws"), "");
+  assert.throws(() => new SqliteDb(path, new RawArchive(blocked)));
+
+  const archive = new RawArchive(tempDir());
+  await new SqliteDb(path, archive).close();
+  checkArchive(archive);
+  const raw = new DatabaseSync(path);
+  assert.deepEqual(asExtras(raw.prepare(SELECT_EXTRAS).all()), EXTRAS);
+  assert.throws(() => raw.prepare("SELECT raw_json FROM observations"), /no such column/);
+  raw.close();
+});
+
+test("postgres: upgrading moves raw_json into the archive", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const lite = new PGlite();
+  for (const sql of POSTGRES_MIGRATIONS.slice(0, 2)) await lite.exec(sql as string);
+  await lite.exec(`CREATE TABLE schema_migrations (version integer PRIMARY KEY, applied_at timestamptz DEFAULT now());
+    INSERT INTO schema_migrations VALUES (1), (2); ${OLD_ROWS}`);
+
+  const blocked = tempDir();
+  writeFileSync(join(blocked, "nws"), "");
+  await assert.rejects(PostgresDb.fromPool(pglitePool(lite), new RawArchive(blocked)));
+
+  const archive = new RawArchive(tempDir());
+  await PostgresDb.fromPool(pglitePool(lite), archive);
+  checkArchive(archive);
+  assert.deepEqual(asExtras((await lite.query(SELECT_EXTRAS)).rows), EXTRAS);
+  await assert.rejects(lite.query("SELECT raw_json FROM observations"), /does not exist/);
+});
 
 // ---- API: also against both databases -----------------------------------------
 
@@ -270,13 +419,13 @@ async function fetchedOnStartup(t: TestContext, db: Db): Promise<string[]> {
     if (id === "KBAD") res.statusCode = 404;
     res.end(JSON.stringify({ features: [feature(new Date().toISOString())] }));
   });
-  await assert.rejects(keepFresh(db, client, AbortSignal.timeout(300)), { name: "AbortError" });
+  await assert.rejects(keepFresh(db, client, new RawArchive(tempDir()), AbortSignal.timeout(300)), { name: "AbortError" });
   return fetched;
 }
 
 test("startup fetches everything if any data is over an hour old, and otherwise waits", async (t) => {
   t.mock.method(console, "log", () => {});
-  const db = new SqliteDb(":memory:");
+  const db = memoryDb();
   await db.upsertStation(KSEA);
   await db.upsertStation({ ...KSEA, id: "KBFI" });
   assert.deepEqual(await fetchedOnStartup(t, db), ["KBFI", "KSEA"]); // never fetched
@@ -292,7 +441,7 @@ test("startup fetches everything if any data is over an hour old, and otherwise 
 test("one station failing doesn't stop the others, and it still counts as stale", async (t) => {
   t.mock.method(console, "log", () => {});
   t.mock.method(console, "error", () => {});
-  const db = new SqliteDb(":memory:");
+  const db = memoryDb();
   await db.upsertStation({ ...KSEA, id: "KBAD" });
   await db.upsertStation(KSEA);
   assert.deepEqual(await fetchedOnStartup(t, db), ["KBAD", "KSEA"]);
@@ -301,7 +450,7 @@ test("one station failing doesn't stop the others, and it still counts as stale"
 });
 
 test("API explains bad requests", async () => {
-  const db = new SqliteDb(":memory:");
+  const db = memoryDb();
   await db.upsertStation(KSEA);
   const cases: [query: string, status: number, error: RegExp][] = [
     ["", 400, /^station: required/],
@@ -321,7 +470,7 @@ test("API explains bad requests", async () => {
 });
 
 test("serves the page", async () => {
-  const res = await createApp(new SqliteDb(":memory:")).request("/");
+  const res = await createApp(memoryDb()).request("/");
   assert.equal(res.status, 200);
   assert.match(res.headers.get("content-type")!, /text\/html/);
   assert.match(await res.text(), /<title>Weather observations<\/title>/);
@@ -329,7 +478,7 @@ test("serves the page", async () => {
 
 test("a database failure is a 500 that doesn't leak details", async (t) => {
   t.mock.method(console, "error", () => {});
-  const db = new SqliteDb(":memory:");
+  const db = memoryDb();
   assert.equal((await createApp(db).request("/healthz")).status, 200);
   await db.close();
   const res = await createApp(db).request("/healthz");
@@ -339,13 +488,13 @@ test("a database failure is a 500 that doesn't leak details", async (t) => {
 
 test("postgres: reopening keeps the data and doesn't re-run migrations", async () => {
   const lite = new PGlite();
-  await (await PostgresDb.fromPool(pglitePool(lite))).upsertStation(KSEA);
-  const db = await PostgresDb.fromPool(pglitePool(lite));
+  await (await PostgresDb.fromPool(pglitePool(lite), new RawArchive(tempDir()))).upsertStation(KSEA);
+  const db = await PostgresDb.fromPool(pglitePool(lite), new RawArchive(tempDir()));
   assert.equal((await db.stations()).length, 1);
 });
 
 test("database URLs: unknown kinds are rejected, and credentials aren't shown", async () => {
-  await assert.rejects(openDb("mysql://localhost/weather"), /postgres:\/\//);
+  await assert.rejects(openDb("mysql://localhost/weather", new RawArchive(tempDir())), /postgres:\/\//);
   assert.equal(describeDb("postgres://user:secret@host/weather"), "Postgres");
   assert.equal(describeDb("data/weather.db"), "weather.db");
 });

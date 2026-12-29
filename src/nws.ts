@@ -56,10 +56,19 @@ const observation = z.object({
   precipitationLast6Hours: measure,
   windChill: measure,
   heatIndex: measure,
+  /** The METAR this came from, if it did: readings between METARs have none. */
+  rawMessage: z.string().nullish(),
+  cloudLayers: z
+    .array(z.object({ amount: z.string(), base: measure }))
+    .nullish()
+    .transform((layers) => (layers ?? []).map((l) => ({ amount: l.amount, base_m: l.base }))),
+  presentWeather: z.array(z.unknown()).nullish().transform((w) => w ?? []),
 });
 
-/** `raw` is the untouched payload, kept so new fields can be extracted later. */
+/** `raw` is the untouched payload, which goes in the raw archive (see raw.ts). */
 export type Observation = z.output<typeof observation> & { raw: unknown };
+
+export const parseObservation = (raw: unknown): Observation => ({ ...observation.parse(raw), raw });
 
 const point = z.object({ properties: z.object({ observationStations: z.string() }) });
 const stationList = z.object({ features: z.array(stationFeature) });
@@ -143,9 +152,9 @@ export class NwsClient {
       // The "next" cursor drops our start time, so stop once a page goes past it.
       let reachedEnd = false;
       for (const { properties: raw } of page.features) {
-        const obs = observation.parse(raw);
+        const obs = parseObservation(raw);
         if (obs.timestamp < since) reachedEnd = true;
-        else out.push({ ...obs, raw });
+        else out.push(obs);
       }
       url = reachedEnd ? null : page.pagination?.next;
     }

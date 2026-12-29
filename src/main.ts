@@ -5,6 +5,7 @@ import { Command, InvalidArgumentError, Option } from "commander";
 import { describeDb, openDb, type Db } from "./db/index.ts";
 import { fetchStation, keepFresh } from "./ingest.ts";
 import { DEFAULT_BASE_URL, NwsClient, isoSeconds } from "./nws.ts";
+import { RawArchive } from "./raw.ts";
 import { createApp } from "./server.ts";
 
 // Each environment keeps its settings in a .env file (see .env.example).
@@ -28,14 +29,16 @@ const program = new Command("weather-data")
       .default("weather-data/0.1"),
   )
   .addOption(new Option("--base-url <url>", "API base URL").env("NWS_BASE_URL").default(DEFAULT_BASE_URL))
+  .addOption(new Option("--raw-dir <path>", "where raw API payloads are kept").env("RAW_DIR").default("data/raw"))
   .configureHelp({ showGlobalOptions: true });
 
-const globals = () => program.opts<{ db: string; userAgent: string; baseUrl: string }>();
+const globals = () => program.opts<{ db: string; rawDir: string; userAgent: string; baseUrl: string }>();
+const archive = () => new RawArchive(globals().rawDir);
 const client = () => new NwsClient(globals());
 
 /** Opens the configured database, and closes it afterwards. */
 async function withDb(fn: (db: Db) => Promise<void>) {
-  const db = await openDb(globals().db);
+  const db = await openDb(globals().db, archive());
   try {
     await fn(db);
   } finally {
@@ -116,10 +119,10 @@ program
   .addOption(new Option("--host <address>", "address to listen on").env("HOST").default("127.0.0.1"))
   .action(async ({ port, host }: { port: number; host: string }) => {
     // Never closed: this runs until the process is stopped.
-    const db = await openDb(globals().db);
+    const db = await openDb(globals().db, archive());
     const server = serve({ fetch: createApp(db).fetch, port, hostname: host }, () => {
       console.log(`listening on http://${host}:${port} (database: ${describeDb(globals().db)})`);
-      void keepFresh(db, client());
+      void keepFresh(db, client(), archive());
     });
     server.on("error", (e) => {
       console.error(`error: ${e.message}`);

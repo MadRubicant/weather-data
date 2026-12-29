@@ -5,5 +5,8 @@ node_modules/
 weather-export*.html
 target/
 
+# Raw API payloads
+/data/
+
 # Local settings
 .env

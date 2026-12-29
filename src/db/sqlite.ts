@@ -3,13 +3,23 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { isoSeconds, type Observation, type Station } from "../nws.ts";
-import { INSERT_COLUMNS, MEASUREMENTS, MEASUREMENT_COLUMNS, type Db, type ObservationRow, type TimeRange } from "./types.ts";
+import type { RawArchive } from "../raw.ts";
+import {
+  INSERT_COLUMNS,
+  MEASUREMENT_COLUMNS,
+  archiveRawJson,
+  changedObservations,
+  observationValues,
+  type Db,
+  type ObservationRow,
+  type TimeRange,
+} from "./types.ts";
 
 /**
  * Each entry upgrades the schema by one version. Append new ones; never edit old ones.
  * Schema changes usually need a matching migration in postgres.ts.
  */
-const MIGRATIONS = [
+export const MIGRATIONS: (string | ((db: DatabaseSync, archive: RawArchive) => void))[] = [
   `
     CREATE TABLE stations (
         station_id   TEXT PRIMARY KEY,
@@ -46,14 +56,40 @@ const MIGRATIONS = [
     CREATE INDEX observations_time ON observations(observed_at);
   `,
   `ALTER TABLE stations ADD COLUMN last_fetched_at TEXT;`,
+  // Move raw_json to the raw archive, and extract the parts we use.
+  (db, archive) => {
+    db.exec(`
+      ALTER TABLE observations ADD COLUMN metar_text TEXT;
+      ALTER TABLE observations ADD COLUMN cloud_layers TEXT;     -- JSON: [{ amount, base_m }]
+      ALTER TABLE observations ADD COLUMN present_weather TEXT;  -- JSON, as in the API
+      ALTER TABLE observations ADD COLUMN raw_hash BLOB;         -- see raw.ts
+    `);
+    const rows = db.prepare("SELECT station_id, observed_at, fetched_at, raw_json FROM observations").all() as {
+      station_id: string;
+      observed_at: string;
+      fetched_at: string;
+      raw_json: string;
+    }[];
+    const update = db.prepare(
+      `UPDATE observations SET metar_text = ?, cloud_layers = ?, present_weather = ?, raw_hash = ?
+       WHERE station_id = ? AND observed_at = ?`,
+    );
+    const payloads = rows.map((r) => ({ ...r, raw: JSON.parse(r.raw_json), fetched_at: new Date(r.fetched_at) }));
+    for (const { row, extra, hash } of archiveRawJson(payloads, archive)) {
+      update.run(...extra, Buffer.from(hash, "hex"), row.station_id, row.observed_at);
+    }
+    db.exec("ALTER TABLE observations DROP COLUMN raw_json");
+  },
 ];
 
 const toDate = (text: string | null) => (text === null ? null : new Date(text));
 
 export class SqliteDb implements Db {
   readonly #db: DatabaseSync;
+  readonly #archive: RawArchive;
 
-  constructor(path: string) {
+  constructor(path: string, archive: RawArchive) {
+    this.#archive = archive;
     this.#db = new DatabaseSync(path);
     this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.#migrate();
@@ -76,10 +112,11 @@ export class SqliteDb implements Db {
 
   #migrate() {
     const { user_version } = this.#db.prepare("PRAGMA user_version").get() as { user_version: number };
-    for (const [i, sql] of MIGRATIONS.entries()) {
+    for (const [i, migration] of MIGRATIONS.entries()) {
       if (i < user_version) continue;
       this.#transaction(() => {
-        this.#db.exec(sql);
+        if (typeof migration === "string") this.#db.exec(migration);
+        else migration(this.#db, this.#archive);
         this.#db.exec(`PRAGMA user_version = ${i + 1}`);
       });
     }
@@ -114,25 +151,40 @@ export class SqliteDb implements Db {
     return toDate(row.latest);
   }
 
-  async upsertObservations(stationId: string, observations: Observation[]) {
-    const insert = this.#db.prepare(
-      `INSERT OR REPLACE INTO observations (${INSERT_COLUMNS.join(", ")})
-       VALUES (${INSERT_COLUMNS.map(() => "?").join(", ")})`,
-    );
+  async upsertObservations(stationId: string, observations: Observation[], fetchedAt = new Date()) {
+    let count = 0;
     this.#transaction(() => {
-      for (const o of observations) {
+      const times = observations.map((o) => isoSeconds(o.timestamp)).sort();
+      const stored = this.#db
+        .prepare(
+          `SELECT observed_at, raw_hash FROM observations
+           WHERE station_id = ? AND observed_at BETWEEN ? AND ?`,
+        )
+        .all(stationId, times[0] ?? "", times.at(-1) ?? "") as { observed_at: string; raw_hash: Uint8Array }[];
+      const changed = changedObservations(
+        observations,
+        new Map(stored.map((r) => [Date.parse(r.observed_at), Buffer.from(r.raw_hash).toString("hex")])),
+      );
+      count = changed.length;
+      this.#archive.append(changed.map((o) => o.raw), fetchedAt);
+      const insert = this.#db.prepare(
+        `INSERT OR REPLACE INTO observations (${INSERT_COLUMNS.join(", ")})
+         VALUES (${INSERT_COLUMNS.map(() => "?").join(", ")})`,
+      );
+      for (const o of changed) {
         insert.run(
           stationId,
           isoSeconds(o.timestamp),
-          o.textDescription || null,
-          ...MEASUREMENT_COLUMNS.map((c) => o[MEASUREMENTS[c]]),
-          JSON.stringify(o.raw),
+          ...observationValues(o),
+          Buffer.from(o.hash, "hex"),
+          isoSeconds(fetchedAt),
         );
       }
       this.#db
         .prepare("UPDATE stations SET last_fetched_at = ? WHERE station_id = ?")
-        .run(isoSeconds(new Date()), stationId);
+        .run(isoSeconds(fetchedAt), stationId);
     });
+    return count;
   }
 
   async oldestFetch() {

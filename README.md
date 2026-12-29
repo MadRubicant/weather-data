@@ -70,12 +70,31 @@ to install.
 ## Data
 
 - `stations`: one row per tracked station.
-- `observations`: one row per `(station_id, observed_at)`. The common fields are
-  pulled out into columns in SI units (°C, km/h, Pa, m, mm). The full payload is kept
-  in `raw_json`, so you can extract more fields later without re-fetching.
-  Timestamps are UTC: ISO-8601 text in SQLite, `timestamptz` in Postgres.
+- `observations`: one row per `(station_id, observed_at)`. The fields we use are in columns,
+  in SI units (°C, km/h, Pa, m, mm). Timestamps are UTC: ISO-8601 text in SQLite,
+  `timestamptz` in Postgres.
 
-Config: `--db` / `DATABASE_URL` (default `weather.db`), `--port` / `PORT`,
+The full API payloads are kept in files, for debugging and for extracting new fields later
+without re-fetching. There's one file per UTC day of fetching, compressed when the day is
+over, with one payload per line:
+
+```
+data/raw/nws/2026-12-28.jsonl.gz
+data/raw/nws/2026-12-29.jsonl
+```
+
+To find a row's payload, look in the file for the day of its `fetched_at`, for the line with
+its station and time:
+
+```sh
+zgrep '"stationId":"KSEA"' data/raw/nws/2026-12-28.jsonl.gz | grep 2026-12-28T20:53
+```
+
+A payload is only written again if NWS revises it (`raw_hash` is how we tell), and the
+earlier version stays in its file. DuckDB can query the files directly:
+`SELECT * FROM 'data/raw/nws/*.jsonl.gz'`.
+
+Config: `--db` / `DATABASE_URL` (default `weather.db`), `--raw-dir` / `RAW_DIR` (default `data/raw`), `--port` / `PORT`,
 `--user-agent` / `NWS_USER_AGENT`,
 `--base-url` / `NWS_BASE_URL`.
 
@@ -136,5 +155,6 @@ pnpm test
 - `src/db/`: storage, with one file per database behind a shared interface.
 - `src/web/index.html`: the dashboard, which loads its data from the API.
 - `src/ingest.ts`: fetching, and keeping the data fresh.
+- `src/raw.ts`: the raw payload files.
 - `src/server.ts`, `src/api/`: the web server, with one file per data source in `api/`.
 - `src/main.ts`: the CLI.

@@ -1,4 +1,5 @@
-import type { Observation, Station } from "../nws.ts";
+import { parseObservation, type Observation, type Station } from "../nws.ts";
+import { rawHash, type RawArchive } from "../raw.ts";
 
 /** Numeric observation columns, and where each comes from in the API payload. */
 export const MEASUREMENTS = {
@@ -26,8 +27,54 @@ export const INSERT_COLUMNS = [
   "observed_at",
   "description",
   ...MEASUREMENT_COLUMNS,
-  "raw_json",
+  "metar_text",
+  "cloud_layers",
+  "present_weather",
+  "raw_hash",
+  "fetched_at",
 ];
+
+const jsonOrNull = (list: unknown[]) => (list.length ? JSON.stringify(list) : null);
+
+/** The columns that only exist in payloads until we extract them, except raw_hash. */
+export const extraValues = (o: Observation) => [
+  o.rawMessage || null,
+  jsonOrNull(o.cloudLayers),
+  jsonOrNull(o.presentWeather),
+];
+
+/** Values for INSERT_COLUMNS from `description` up to, not including, `raw_hash`. */
+export const observationValues = (o: Observation) => [
+  o.textDescription || null,
+  ...MEASUREMENT_COLUMNS.map((c) => o[MEASUREMENTS[c]]),
+  ...extraValues(o),
+];
+
+/** The observations that are new or that NWS has revised, given the stored hashes by time. */
+export function changedObservations(observations: Observation[], stored: Map<number, string>) {
+  return observations
+    .map((o) => ({ ...o, hash: rawHash(o.raw) }))
+    .filter((o) => stored.get(o.timestamp.getTime()) !== o.hash);
+}
+
+/**
+ * For the migration that removes raw_json: copies payloads into the archive, by the day they
+ * were fetched, and checks that they can be read back.
+ */
+export function archiveRawJson<Row extends { raw: unknown; fetched_at: Date }>(rows: Row[], archive: RawArchive) {
+  const byDay = new Map<string, Row[]>();
+  for (const row of rows) {
+    const day = row.fetched_at.toISOString().slice(0, 10);
+    byDay.set(day, [...(byDay.get(day) ?? []), row]);
+  }
+  for (const [day, dayRows] of byDay) {
+    archive.append(dayRows.map((r) => r.raw), dayRows[0]!.fetched_at);
+    const saved = new Set(archive.readDay(dayRows[0]!.fetched_at).map(rawHash));
+    if (!dayRows.every((r) => saved.has(rawHash(r.raw)))) throw new Error(`raw archive for ${day} is incomplete`);
+  }
+  if (rows.length) console.log(`moved ${rows.length} raw payloads out of the database`);
+  return rows.map((row) => ({ row, extra: extraValues(parseObservation(row.raw)), hash: rawHash(row.raw) }));
+}
 
 export type ObservationRow = { observed_at: Date; description: string | null } & Record<
   MeasurementColumn,
@@ -50,13 +97,14 @@ export interface Db {
   stations(): Promise<Station[]>;
   latestObservation(stationId: string): Promise<Date | null>;
   /**
-   * Records a fetch: inserts its observations, replacing any we already have (NWS sometimes
-   * revises recent ones), and notes when it happened, even if there were none.
+   * Records a fetch: stores the observations that are new, or that NWS has revised, and notes
+   * when it happened. Their payloads go in the raw archive first, so every row has one.
+   * Returns how many were new or revised.
    */
-  upsertObservations(stationId: string, observations: Observation[]): Promise<void>;
+  upsertObservations(stationId: string, observations: Observation[], fetchedAt?: Date): Promise<number>;
   /** When the least recently fetched station was fetched; null if any never was, or there are none. */
   oldestFetch(): Promise<Date | null>;
-  /** A station's observations, oldest first, without raw_json; optionally only from <= time < to. */
+  /** A station's observations, oldest first; optionally only from <= time < to. */
   observations(stationId: string, range?: TimeRange): Promise<ObservationRow[]>;
   summary(): Promise<StationSummary[]>;
   close(): Promise<void>;
