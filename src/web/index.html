@@ -59,14 +59,40 @@ h2 { font-size: 15px; font-weight: 600; margin: 32px 0 8px; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button:hover { background: var(--hover-wash); }
 .seg button[aria-pressed="true"] { font-weight: 600; background: var(--hover-wash); }
-.station-toggle {
+.chip {
   display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
-  border: 1px solid var(--border); border-radius: 8px; padding: 3px 9px; background: var(--surface-1); cursor: pointer;
+  border: 1px solid var(--border); border-radius: 8px; padding: 3px 3px 3px 9px; background: var(--surface-1);
 }
-.station-toggle input { margin: 0; }
+.chip.loading { opacity: .55; }
+.chip button {
+  font: inherit; line-height: 1; color: var(--text-secondary); background: none; border: 0;
+  border-radius: 5px; padding: 4px 6px; cursor: pointer;
+}
+.chip button:hover { background: var(--hover-wash); color: var(--text-primary); }
+#stations { flex-wrap: wrap; }
+#chips { display: contents; }
+.picker { position: relative; }
+.picker input {
+  font: inherit; font-size: 13px; color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 8px; padding: 4px 9px; width: 190px;
+}
+.picker input::placeholder { color: var(--text-secondary); opacity: 1; }
+.picker-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; width: min(380px, calc(100vw - 40px));
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); font-size: 13px;
+}
+.picker-menu ul { list-style: none; margin: 0; padding: 4px; max-height: 300px; overflow-y: auto; }
+.picker-menu li { display: flex; gap: 8px; padding: 5px 8px; border-radius: 5px; cursor: pointer; }
+.picker-menu li.active { background: var(--hover-wash); }
+.picker-menu li .check { width: 12px; flex: none; }
+.picker-menu li .sid { font-weight: 600; min-width: 42px; }
+.picker-menu li .name { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-menu p { margin: 0; padding: 6px 12px 8px; color: var(--text-secondary); font-size: 12px; }
+.picker-menu ul:empty { display: none; }
 .key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; }
 
-.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 12px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(520px, 100%), 1fr)); gap: 12px; }
 .card {
   background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 12px 12px 4px;
   position: relative;
@@ -121,14 +147,27 @@ tbody tr:hover { background: var(--hover-wash); }
   <h1>Weather observations</h1>
   <p class="sub" id="summary" role="status">Loading…</p>
 
-  <div id="content" hidden>
-  <div class="filters" role="toolbar" aria-label="Filters">
+  <div class="filters" id="filters" hidden role="toolbar" aria-label="Filters">
     <div class="group"><span class="label">Range</span><div class="seg" id="range"></div></div>
-    <div class="group" id="stations"><span class="label">Stations</span></div>
+    <div class="group" id="stations">
+      <span class="label">Stations</span>
+      <span id="chips"></span>
+      <div class="picker" id="picker">
+        <input id="station-search" type="text" autocomplete="off" spellcheck="false" role="combobox"
+          aria-label="Add a station" aria-autocomplete="list" aria-expanded="false" aria-controls="station-options">
+        <div class="picker-menu" id="station-menu" hidden>
+          <ul id="station-options" role="listbox" aria-label="Stations" aria-multiselectable="true"></ul>
+          <p id="station-more"></p>
+        </div>
+      </div>
+    </div>
     <div class="group"><span class="label">Units</span><div class="seg" id="units"></div></div>
     <div class="group"><span class="label">Time</span><div class="seg" id="tz"></div></div>
   </div>
 
+  <p class="empty-note" id="problems" role="status"></p>
+
+  <div id="content" hidden>
   <div class="legend" id="legend"></div>
   <div class="charts" id="charts"></div>
   <p class="empty-note" id="empty-note"></p>
@@ -149,7 +188,8 @@ const HOUR = 3600;
 
 // ---- Loading ------------------------------------------------------------------
 const DAYS = 7;
-const MAX_STATIONS = 5;
+const MAX_STATIONS = 8;      // as many as there are distinguishable colors
+const DEFAULT_STATIONS = 5;  // how many to start with if the address doesn't name any
 
 async function getJson(path) {
   const res = await fetch(path);
@@ -157,9 +197,6 @@ async function getJson(path) {
   if (!res.ok) throw new Error(body.error ?? `the server answered ${res.status}`);
   return body;
 }
-
-// Placeholder: the first few by id, until there's a way to choose them.
-const pickStations = tracked => tracked.slice(0, MAX_STATIONS);
 
 async function loadSeries(station, from, to) {
   const query = new URLSearchParams({ station, from: from.toISOString(), to: to.toISOString() });
@@ -172,28 +209,19 @@ async function loadSeries(station, from, to) {
   return { ...columns, t: columns.observed_at.map(s => Date.parse(s) / 1000) };
 }
 
-async function load() {
-  const { stations: tracked } = await getJson("/api/weather/stations");
-  const stations = pickStations(tracked).map(s => ({ id: s.station, name: s.name }));
-  // One window for every station, so they share an x axis.
-  const to = new Date(), from = new Date(to - DAYS * 24 * HOUR * 1000);
-  const series = await Promise.all(stations.map(s => loadSeries(s.id, from, to)));
-  return {
-    stations,
-    trackedCount: tracked.length,
-    from: from / 1000,
-    to: to / 1000,
-    series: Object.fromEntries(stations.map((s, i) => [s.id, series[i]])),
-  };
-}
-
-let DATA;
+let tracked; // every station we collect, by id
 try {
-  DATA = await load();
+  tracked = new Map((await getJson("/api/weather/stations")).stations.map(s =>
+    [s.station, { id: s.station, name: s.name, last: Date.parse(s.last_observed_at ?? 0) }]));
 } catch (e) {
   document.getElementById("summary").textContent = `Couldn't load the data: ${e.message}. Reload to try again.`;
   throw e;
 }
+
+// One window for every station, whenever it's added, so they share an x axis.
+const WINDOW = { to: new Date() };
+WINDOW.from = new Date(WINDOW.to - DAYS * 24 * HOUR * 1000);
+const T1 = WINDOW.to / 1000;
 
 // ---- Measurements: label, units, and conversion per unit system ----------
 const id = v => v;
@@ -225,16 +253,17 @@ const METRICS = [
 ];
 
 // ---- State ------------------------------------------------------------------
-const stations = DATA.stations;
-// Color follows the station (its fixed slot), never its position in the current filter.
-const slotOf = Object.fromEntries(stations.map((s, i) => [s.id, i]));
-const colorOf = sid => `var(--series-${slotOf[sid] + 1})`;
+// The chosen stations. Color follows the station: it keeps its slot for as long as it's chosen,
+// and only a station that has been removed gives up its color to a new one.
+let chosen = [];            // [{ id, name, slot, col }], where col is null until it has loaded
+const loaded = new Map();   // id -> col, so adding a station back is instant
+const problems = new Map(); // id -> what went wrong with it
+const colorOf = sid => `var(--series-${chosen.find(s => s.id === sid).slot + 1})`;
 
 const state = {
   range: "7d",
   units: "metric",
   utc: false,
-  selected: new Set(stations.map(s => s.id)),
   hoverT: null,
   sortKey: "t", sortDir: -1, page: 0,
 };
@@ -268,15 +297,12 @@ const unitOf = m => UNITS[m.u][state.units][0];
 
 // ---- Filtering ----------------------------------------------------------------
 function windowStart() {
-  return DATA.to - RANGES.find(r => r[0] === state.range)[2] * HOUR;
+  return T1 - RANGES.find(r => r[0] === state.range)[2] * HOUR;
 }
 function visibleSeries() {
   const t0 = windowStart();
-  return stations.filter(s => state.selected.has(s.id)).map(s => {
-    const col = DATA.series[s.id];
-    let i0 = lowerBound(col.t, t0);
-    return { id: s.id, name: s.name, col, i0, i1: col.t.length };
-  });
+  return chosen.filter(s => s.col).map(({ id, name, col }) =>
+    ({ id, name, col, i0: lowerBound(col.t, t0), i1: col.t.length }));
 }
 function lowerBound(arr, x) {
   let lo = 0, hi = arr.length;
@@ -335,7 +361,7 @@ function renderCharts() {
   host.replaceChildren();
   charts.length = 0;
   const series = visibleSeries();
-  const t0 = windowStart(), t1 = DATA.to;
+  const t0 = windowStart(), t1 = T1;
   const empty = [];
 
   for (const m of METRICS.filter(m => m.chart)) {
@@ -641,21 +667,164 @@ segmented("range", RANGES.map(r => [r[0], r[1]]), () => state.range, v => { stat
 segmented("units", [["metric", "Metric"], ["us", "US"]], () => state.units, v => state.units = v);
 segmented("tz", [[false, "Local"], [true, "UTC"]], () => state.utc, v => state.utc = v);
 
-const stationHost = document.getElementById("stations");
-for (const s of stations) {
-  const lab = document.createElement("label");
-  lab.className = "station-toggle"; lab.title = s.name;
-  const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = state.selected.has(s.id);
-  cb.onchange = () => { cb.checked ? state.selected.add(s.id) : state.selected.delete(s.id); state.page = 0; renderAll(); };
-  const key = document.createElement("span"); key.className = "key"; key.style.background = colorOf(s.id);
-  lab.append(cb, key, s.id);
-  stationHost.append(lab);
+// ---- Choosing stations ------------------------------------------------------------------
+// The choice is kept in the address (?stations=KSEA,KBFI), so it survives a reload and can be shared.
+function saveChoice() {
+  const url = new URL(location.href);
+  url.searchParams.delete("stations");
+  const ids = chosen.map(s => s.id).join(",");
+  history.replaceState(null, "", `${url.pathname}?${[...url.searchParams].length ? url.searchParams + "&" : ""}stations=${ids}`);
 }
+function savedChoice() {
+  const ids = new URLSearchParams(location.search).get("stations");
+  if (ids === null) {
+    const recent = [...tracked.values()].filter(s => s.last >= WINDOW.from);
+    return (recent.length ? recent : [...tracked.values()]).slice(0, DEFAULT_STATIONS).map(s => s.id);
+  }
+  return [...new Set(ids.toUpperCase().split(",").map(s => s.trim()).filter(Boolean))];
+}
+
+async function addStation(sid) {
+  if (chosen.some(s => s.id === sid)) return;
+  if (!tracked.has(sid)) { problems.set(sid, `${sid} isn't being tracked.`); return; }
+  if (chosen.length >= MAX_STATIONS) {
+    problems.set(sid, `${sid} was left out: only ${MAX_STATIONS} stations fit.`);
+    return;
+  }
+  const used = new Set(chosen.map(s => s.slot));
+  let slot = 0;
+  while (used.has(slot)) slot++;
+  const station = { ...tracked.get(sid), slot, col: loaded.get(sid) ?? null };
+  chosen.push(station);
+  problems.delete(sid);
+  if (station.col) return;
+  try {
+    const col = await loadSeries(sid, WINDOW.from, WINDOW.to);
+    loaded.set(sid, col);
+    station.col = col;
+  } catch (e) {
+    if (!chosen.includes(station)) return; // removed in the meantime
+    chosen = chosen.filter(s => s !== station);
+    problems.set(sid, `Couldn't load ${sid}: ${e.message}. Add it again to retry.`);
+  }
+}
+/** Adds a station if it isn't chosen, and removes it if it is. */
+function toggleStation(sid) {
+  problems.clear();
+  let loading;
+  if (chosen.some(s => s.id === sid)) chosen = chosen.filter(s => s.id !== sid);
+  else loading = addStation(sid);
+  saveChoice();
+  state.page = 0;
+  renderAll();
+  loading?.then(renderAll);
+}
+
+function renderChips() {
+  document.getElementById("chips").replaceChildren(...chosen.map(s => {
+    const chip = document.createElement("span");
+    chip.className = s.col ? "chip" : "chip loading"; chip.title = s.name;
+    const key = document.createElement("span"); key.className = "key"; key.style.background = colorOf(s.id);
+    const remove = document.createElement("button");
+    remove.textContent = "×"; remove.setAttribute("aria-label", `Remove ${s.id}`);
+    remove.onclick = () => { toggleStation(s.id); search.focus(); closeMenu(); };
+    chip.append(key, s.id, remove);
+    return chip;
+  }));
+  const full = chosen.length >= MAX_STATIONS;
+  search.placeholder = full ? `${MAX_STATIONS} is the most that fit` : "Add a station…";
+  document.getElementById("problems").textContent = [...problems.values()].join(" ");
+}
+
+const MAX_OPTIONS = 50;
+const search = document.getElementById("station-search"), menu = document.getElementById("station-menu");
+const optionList = document.getElementById("station-options");
+let options = [], active = -1;
+
+/**
+ * Stations matching every word typed. Ids that start with it come first, with or without the
+ * K that most US ids start with, then the rest by id.
+ */
+function matchStations(text) {
+  const query = text.trim().toLowerCase(), words = query.split(/\s+/);
+  const matches = [...tracked.values()].filter(s => {
+    const haystack = `${s.id} ${s.name}`.toLowerCase();
+    return words.every(w => haystack.includes(w));
+  });
+  const rank = s => s.id.toLowerCase().startsWith(query) || s.id.slice(1).toLowerCase().startsWith(query) ? 0 : 1;
+  return matches.sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1));
+}
+function renderMenu() {
+  const matches = matchStations(search.value);
+  options = matches.slice(0, MAX_OPTIONS);
+  active = Math.min(active, options.length - 1);
+  const full = chosen.length >= MAX_STATIONS;
+  optionList.replaceChildren(...options.map((s, i) => {
+    const on = chosen.some(c => c.id === s.id);
+    const li = document.createElement("li");
+    li.id = `station-option-${i}`;
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", String(on));
+    if (full && !on) { li.setAttribute("aria-disabled", "true"); li.style.opacity = ".45"; }
+    for (const [cls, text] of [["check", on ? "✓" : ""], ["sid", s.id], ["name", s.name]]) {
+      const span = document.createElement("span"); span.className = cls; span.textContent = text;
+      li.append(span);
+    }
+    li.onpointermove = () => { if (active !== i) setActive(i, false); };
+    li.onclick = () => choose(i);
+    return li;
+  }));
+  const more = matches.length - options.length;
+  const note = document.getElementById("station-more");
+  note.textContent = !matches.length ? "No tracked station matches."
+    : full ? "Remove a station to add another."
+    : more ? `${more.toLocaleString()} more. Keep typing to narrow it down.` : "";
+  note.hidden = !note.textContent;
+  menu.hidden = false;
+  // Line up with the search box, unless that would run off the right of the window.
+  const room = document.documentElement.clientWidth - 12 - search.getBoundingClientRect().left;
+  menu.style.left = `${Math.min(0, room - menu.offsetWidth)}px`;
+  search.setAttribute("aria-expanded", "true");
+  setActive(active, false);
+}
+function setActive(i, scroll = true) {
+  active = i;
+  [...optionList.children].forEach((li, j) => li.classList.toggle("active", i === j));
+  if (i < 0) { search.removeAttribute("aria-activedescendant"); return; }
+  search.setAttribute("aria-activedescendant", `station-option-${i}`);
+  if (scroll) optionList.children[i].scrollIntoView({ block: "nearest" });
+}
+function closeMenu() {
+  menu.hidden = true; active = -1;
+  search.setAttribute("aria-expanded", "false");
+  search.removeAttribute("aria-activedescendant");
+}
+/** Leaves the menu open, to choose several. */
+function choose(i) {
+  const s = options[i];
+  if (!s || (chosen.length >= MAX_STATIONS && !chosen.some(c => c.id === s.id))) return;
+  toggleStation(s.id);
+  if (search.value) { search.value = ""; active = -1; }
+  renderMenu();
+}
+search.addEventListener("focus", renderMenu);
+search.addEventListener("click", () => { if (menu.hidden) renderMenu(); });
+search.addEventListener("input", () => { active = search.value.trim() ? 0 : -1; renderMenu(); });
+search.addEventListener("keydown", e => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (menu.hidden) renderMenu();
+    if (options.length) setActive(e.key === "ArrowDown" ? (active + 1) % options.length : (active <= 0 ? options.length : active) - 1);
+  } else if (e.key === "Enter" && !menu.hidden) { e.preventDefault(); choose(active); }
+  else if (e.key === "Escape") closeMenu();
+});
+menu.addEventListener("pointerdown", e => e.preventDefault()); // keep the focus in the search box
+search.addEventListener("blur", closeMenu);
 
 function renderLegend() {
   const host = document.getElementById("legend");
   host.replaceChildren();
-  const sel = stations.filter(s => state.selected.has(s.id));
+  const sel = chosen.filter(s => s.col);
   if (sel.length < 2) return; // one series needs no legend; the station is named in the summary
   for (const s of sel) {
     const item = document.createElement("span");
@@ -665,26 +834,31 @@ function renderLegend() {
   }
 }
 function renderSummary() {
-  const n = stations.reduce((a, s) => a + DATA.series[s.id].t.length, 0);
+  const ready = chosen.filter(s => s.col), loading = ready.length < chosen.length;
+  const n = ready.reduce((a, s) => a + s.col.t.length, 0);
   document.getElementById("content").hidden = n === 0;
-  if (!stations.length) {
-    document.getElementById("summary").textContent = "No stations are being tracked yet.";
-    return;
-  }
-  const latest = Math.max(...stations.map(s => DATA.series[s.id].t.at(-1) ?? -Infinity));
+  document.getElementById("filters").hidden = tracked.size === 0;
+  const summary = document.getElementById("summary");
+  if (!tracked.size) { summary.textContent = "No stations are being tracked yet."; return; }
+  if (!chosen.length) { summary.textContent = `${tracked.size.toLocaleString()} stations to choose from. Add one to see its data.`; return; }
+  if (!ready.length) { summary.textContent = "Loading…"; return; }
   const parts = [
-    stations.length === 1 ? `${stations[0].id} (${stations[0].name})`
-      : DATA.trackedCount > stations.length ? `${stations.length} of ${DATA.trackedCount} stations`
-      : `${stations.length} stations`,
+    ready.length === 1 ? `${ready[0].id} (${ready[0].name})`
+      : `${ready.length} of ${tracked.size.toLocaleString()} stations`,
     n ? `${n.toLocaleString()} observations in the last ${DAYS} days` : `no observations in the last ${DAYS} days`,
   ];
-  if (n) parts.push(`latest ${fmtFull(latest)}`);
-  document.getElementById("summary").textContent = parts.join(" · ");
+  if (n) parts.push(`latest ${fmtFull(Math.max(...ready.map(s => s.col.t.at(-1) ?? -Infinity)))}`);
+  if (loading) parts.push("loading more…");
+  summary.textContent = parts.join(" · ");
 }
-function renderAll() { renderSummary(); renderLegend(); renderCharts(); renderTable(); }
+function renderAll() { renderSummary(); renderChips(); renderLegend(); renderCharts(); renderTable(); }
 
 let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderCharts, 150); });
+
+const loading = savedChoice().map(addStation); // each takes its place, and color, right away
+renderAll();
+await Promise.all(loading);
 renderAll();
 </script>
 </body>

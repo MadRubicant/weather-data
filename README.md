@@ -37,7 +37,7 @@ hours of overlap so revised readings get replaced.
 
 | Route | Returns |
 |---|---|
-| `GET /` | the dashboard: the last 7 days, for up to five stations |
+| `GET /` | the dashboard: the last 7 days, for up to 8 stations. `/?stations=KSEA,KBFI` opens those |
 | `GET /api/weather/stations` | tracked stations, and the dates each has data for |
 | `GET /api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-29` | one station's observations |
 | `GET /healthz` | whether the server can reach its database, and how fresh the data is |
