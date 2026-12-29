@@ -3,4 +3,4 @@ node_modules/
 *.db-wal
 *.db-shm
 weather-export*.html
-target/
+target/deploy/deploy.env

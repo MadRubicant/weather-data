@@ -8,7 +8,7 @@ power data can go in the same database and join on time.
 
 ## Setup
 
-Needs Node 26 or newer, which runs the TypeScript directly (there's no build step).
+Needs Node 24 or newer, which runs the TypeScript directly (there's no build step).
 
 ```sh
 npm install
@@ -53,6 +53,22 @@ Rerun it after a `fetch` to refresh the file.
 
 Config: `--db` / `WEATHER_DB` (default `weather.db`), `--user-agent` / `NWS_USER_AGENT`,
 `--base-url` / `NWS_BASE_URL`.
+
+## Deploying
+
+```sh
+cp deploy/deploy.env.example deploy/deploy.env   # then fill it in
+deploy/deploy.sh
+```
+
+Copies the code to `~/weather-data` on the server over SSH, installs a private copy of
+Node there, and adds a cron entry that runs `fetch` hourly. It needs no sudo, and is safe
+to re-run after any change. The first deploy seeds the server with your local
+`weather.db`; later ones never touch the server's data.
+
+```sh
+ssh <host> tail weather-data/fetch.log   # check on the hourly fetch
+```
 
 ## Development
 
