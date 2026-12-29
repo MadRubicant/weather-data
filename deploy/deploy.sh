@@ -22,7 +22,7 @@ if [[ ! -f deploy/deploy.env ]]; then
 fi
 source deploy/deploy.env
 : "${DEPLOY_HOST:?set it in deploy/deploy.env}" "${NWS_USER_AGENT:?set it in deploy/deploy.env}"
-: "${DATABASE_URL:=data/weather.db}" "${PORT:=3000}"
+: "${DATABASE_URL:=data/weather.db}" "${PORT:=3000}" "${FETCH_REGIONS:=}" "${FETCH_STATIONS:=}"
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -47,6 +47,8 @@ upload --delete --exclude node_modules --exclude '*.test.ts' \
 remote 'umask 077; cat > weather-data/.env' <<EOF
 DATABASE_URL="$DATABASE_URL"
 PORT=$PORT
+FETCH_REGIONS="$FETCH_REGIONS"
+FETCH_STATIONS="$FETCH_STATIONS"
 NWS_USER_AGENT="$NWS_USER_AGENT"
 EOF
 

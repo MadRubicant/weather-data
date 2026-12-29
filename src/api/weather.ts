@@ -61,17 +61,17 @@ export function weatherApi(db: Db) {
   const app = new Hono();
 
   app.get("/stations", async (c) => {
-    const summaries = new Map((await db.summary()).map((s) => [s.id, s]));
+    const ranges = new Map((await db.dateRanges()).map((s) => [s.id, s]));
     const stations = (await db.stations()).map((s) => {
-      const { count = 0, first = null, last = null } = summaries.get(s.id) ?? {};
+      const { first = null, last = null } = ranges.get(s.id) ?? {};
       return {
         station: s.id,
         name: s.name,
+        region: s.region,
         latitude: s.latitude,
         longitude: s.longitude,
         elevation_m: s.elevationM,
         time_zone: s.timeZone,
-        observation_count: count,
         first_observed_at: first && isoSeconds(first),
         last_observed_at: last && isoSeconds(last),
       };
@@ -89,7 +89,7 @@ export function weatherApi(db: Db) {
   app.get("/observations", validQuery, async (c) => {
     const { station, from, to } = c.req.valid("query");
     if (!(await db.stations()).some((s) => s.id === station)) {
-      return c.json({ error: `station ${station} isn't tracked` }, 404);
+      return c.json({ error: `station ${station} isn't in the database` }, 404);
     }
     const rows = await db.observations(station, { from, to });
     return c.json({

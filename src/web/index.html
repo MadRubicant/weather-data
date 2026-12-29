@@ -88,6 +88,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 32px 0 8px; }
 .picker-menu li .check { width: 12px; flex: none; }
 .picker-menu li .sid { font-weight: 600; min-width: 42px; }
 .picker-menu li .name { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-menu li .region { color: var(--text-secondary); margin-left: auto; }
 .picker-menu p { margin: 0; padding: 6px 12px 8px; color: var(--text-secondary); font-size: 12px; }
 .picker-menu ul:empty { display: none; }
 .key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; }
@@ -212,7 +213,7 @@ async function loadSeries(station, from, to) {
 let tracked; // every station we collect, by id
 try {
   tracked = new Map((await getJson("/api/weather/stations")).stations.map(s =>
-    [s.station, { id: s.station, name: s.name, last: Date.parse(s.last_observed_at ?? 0) }]));
+    [s.station, { id: s.station, name: s.name, region: s.region ?? "", last: Date.parse(s.last_observed_at ?? 0) }]));
 } catch (e) {
   document.getElementById("summary").textContent = `Couldn't load the data: ${e.message}. Reload to try again.`;
   throw e;
@@ -686,7 +687,7 @@ function savedChoice() {
 
 async function addStation(sid) {
   if (chosen.some(s => s.id === sid)) return;
-  if (!tracked.has(sid)) { problems.set(sid, `${sid} isn't being tracked.`); return; }
+  if (!tracked.has(sid)) { problems.set(sid, `There's no data for ${sid}.`); return; }
   if (chosen.length >= MAX_STATIONS) {
     problems.set(sid, `${sid} was left out: only ${MAX_STATIONS} stations fit.`);
     return;
@@ -723,7 +724,7 @@ function toggleStation(sid) {
 function renderChips() {
   document.getElementById("chips").replaceChildren(...chosen.map(s => {
     const chip = document.createElement("span");
-    chip.className = s.col ? "chip" : "chip loading"; chip.title = s.name;
+    chip.className = s.col ? "chip" : "chip loading"; chip.title = [s.name, s.region].filter(Boolean).join(", ");
     const key = document.createElement("span"); key.className = "key"; key.style.background = colorOf(s.id);
     const remove = document.createElement("button");
     remove.textContent = "×"; remove.setAttribute("aria-label", `Remove ${s.id}`);
@@ -743,15 +744,16 @@ let options = [], active = -1;
 
 /**
  * Stations matching every word typed. Ids that start with it come first, with or without the
- * K that most US ids start with, then the rest by id.
+ * K that most US ids start with, then ones in a state that was typed, then the rest by id.
  */
 function matchStations(text) {
   const query = text.trim().toLowerCase(), words = query.split(/\s+/);
   const matches = [...tracked.values()].filter(s => {
-    const haystack = `${s.id} ${s.name}`.toLowerCase();
+    const haystack = `${s.id} ${s.name} ${s.region}`.toLowerCase();
     return words.every(w => haystack.includes(w));
   });
-  const rank = s => s.id.toLowerCase().startsWith(query) || s.id.slice(1).toLowerCase().startsWith(query) ? 0 : 1;
+  const rank = s => s.id.toLowerCase().startsWith(query) || s.id.slice(1).toLowerCase().startsWith(query) ? 0
+    : words.includes(s.region.toLowerCase()) ? 1 : 2;
   return matches.sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1));
 }
 function renderMenu() {
@@ -766,7 +768,7 @@ function renderMenu() {
     li.setAttribute("role", "option");
     li.setAttribute("aria-selected", String(on));
     if (full && !on) { li.setAttribute("aria-disabled", "true"); li.style.opacity = ".45"; }
-    for (const [cls, text] of [["check", on ? "✓" : ""], ["sid", s.id], ["name", s.name]]) {
+    for (const [cls, text] of [["check", on ? "✓" : ""], ["sid", s.id], ["name", s.name], ["region", s.region]]) {
       const span = document.createElement("span"); span.className = cls; span.textContent = text;
       li.append(span);
     }
@@ -776,7 +778,7 @@ function renderMenu() {
   }));
   const more = matches.length - options.length;
   const note = document.getElementById("station-more");
-  note.textContent = !matches.length ? "No tracked station matches."
+  note.textContent = !matches.length ? "No station matches."
     : full ? "Remove a station to add another."
     : more ? `${more.toLocaleString()} more. Keep typing to narrow it down.` : "";
   note.hidden = !note.textContent;
@@ -839,7 +841,7 @@ function renderSummary() {
   document.getElementById("content").hidden = n === 0;
   document.getElementById("filters").hidden = tracked.size === 0;
   const summary = document.getElementById("summary");
-  if (!tracked.size) { summary.textContent = "No stations are being tracked yet."; return; }
+  if (!tracked.size) { summary.textContent = "There are no stations yet."; return; }
   if (!chosen.length) { summary.textContent = `${tracked.size.toLocaleString()} stations to choose from. Add one to see its data.`; return; }
   if (!ready.length) { summary.textContent = "Loading…"; return; }
   const parts = [

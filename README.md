@@ -20,16 +20,30 @@ cp .env.example .env   # then fill it in
 
 ```sh
 node src/main.ts find 47.6062 -122.3321   # stations near a lat/lon
-node src/main.ts add KSEA KBFI            # start tracking stations
-node src/main.ts fetch                    # pull new observations for all tracked stations
+node src/main.ts fetch KSEA KBFI          # get some stations' observations, once
 node src/main.ts status                   # what's in the DB
-node src/main.ts serve                    # run the web server
+node src/main.ts serve                    # run the web server, and keep fetching
 ```
 
-The NWS API only serves about the **last 7 days** of observations. The web server keeps
-the data at most an hour old by itself: it fetches on startup if anything is older than
-that, and then every hour. Each fetch picks up from the newest stored observation, with 3
-hours of overlap so revised readings get replaced.
+### What gets fetched
+
+`FETCH_REGIONS` lists the states and territories to collect, by postal code, like
+`CA,OR,PR`. `serve` fetches every airport weather station in them about once an hour.
+`FETCH_STATIONS` adds single stations on top, by id, like `KSEA,KBFI`, wherever they are and
+even if they aren't in the station list below. If both are empty, nothing is fetched, and the
+server logs a warning.
+
+A region's stations come from the Aviation Weather Center's [list](https://aviationweather.gov/data/api/),
+downloaded once a day. A station that leaves the list, or whose state is taken out of
+`FETCH_REGIONS`, isn't fetched any more unless it's in `FETCH_STATIONS`. Its data stays.
+
+Requests are spread evenly over the hour, and never more than one a second. New stations, and
+ones that are overdue because the server was off, go first. Each fetch picks up from the
+newest stored observation, with 3 hours of overlap so revised readings get replaced. NWS only
+serves about the **last 7 days**, so anything older than that when we start is out of reach.
+
+Each measurement is stored in one unit, and has always arrived in it. If one ever arrives in
+another, it's left empty and logged; the raw payload still has it.
 
 ## API
 
@@ -38,9 +52,9 @@ hours of overlap so revised readings get replaced.
 | Route | Returns |
 |---|---|
 | `GET /` | the dashboard: the last 7 days, for up to 8 stations. `/?stations=KSEA,KBFI` opens those |
-| `GET /api/weather/stations` | tracked stations, and the dates each has data for |
+| `GET /api/weather/stations` | every station we have, and the dates each has data for |
 | `GET /api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-29` | one station's observations |
-| `GET /healthz` | whether the server can reach its database, and how fresh the data is |
+| `GET /healthz` | whether the server can reach its database, and how many stations are overdue for a fetch |
 
 `from` is included and `to` isn't. They can be dates or times, and default to the last
 7 days; a request can cover up to 366 days. Field names and units match the database.
@@ -69,7 +83,7 @@ to install.
 
 ## Data
 
-- `stations`: one row per tracked station.
+- `stations`: one row per station. `listed_at` is when it was last in the station list.
 - `observations`: one row per `(station_id, observed_at)`. The fields we use are in columns,
   in SI units (°C, km/h, Pa, m, mm). Timestamps are UTC: ISO-8601 text in SQLite,
   `timestamptz` in Postgres.
@@ -94,7 +108,7 @@ A payload is only written again if NWS revises it (`raw_hash` is how we tell), a
 earlier version stays in its file. DuckDB can query the files directly:
 `SELECT * FROM 'data/raw/nws/*.jsonl.gz'`.
 
-Config: `--db` / `DATABASE_URL` (default `weather.db`), `--raw-dir` / `RAW_DIR` (default `data/raw`), `--port` / `PORT`,
+Config: `--db` / `DATABASE_URL` (default `weather.db`), `--raw-dir` / `RAW_DIR` (default `data/raw`), `--port` / `PORT`, `--regions` / `FETCH_REGIONS`, `--stations` / `FETCH_STATIONS`,
 `--user-agent` / `NWS_USER_AGENT`,
 `--base-url` / `NWS_BASE_URL`.
 
@@ -120,12 +134,7 @@ sudo -u postgres createuser ubuntu
 sudo -u postgres createdb --owner ubuntu weather
 ```
 
-Then deploy. A new server starts with no stations, so add one there. (`fetch` also
-gets its data right away; `add` waits for the next hourly fetch.)
-
-```sh
-ssh <host> 'cd weather-data && node/bin/node app/src/main.ts fetch KSEA'
-```
+Then set `FETCH_REGIONS` in `deploy.env`, and deploy.
 
 The app only listens on localhost. Caddy handles HTTPS and forwards to it, in
 `/etc/caddy/Caddyfile`:
@@ -156,5 +165,6 @@ pnpm test
 - `src/web/index.html`: the dashboard, which loads its data from the API.
 - `src/ingest.ts`: fetching, and keeping the data fresh.
 - `src/raw.ts`: the raw payload files.
+- `src/stations.ts`: which stations there are, and which to fetch.
 - `src/server.ts`, `src/api/`: the web server, with one file per data source in `api/`.
 - `src/main.ts`: the CLI.

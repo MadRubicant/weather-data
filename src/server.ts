@@ -4,11 +4,14 @@ import { readFile } from "node:fs/promises";
 import { Hono } from "hono";
 import { weatherApi } from "./api/weather.ts";
 import type { Db } from "./db/index.ts";
-import { isoSeconds } from "./nws.ts";
+import { selectedStations, type Selection } from "./stations.ts";
 
 const PAGE = new URL("./web/index.html", import.meta.url);
 
-export function createApp(db: Db) {
+const OVERDUE_MS = 2 * 3_600_000;
+
+/** `selection` is what's being fetched. */
+export function createApp(db: Db, selection: Selection = { regions: [], stations: [] }) {
   const app = new Hono();
 
   app.get("/", async (c) => {
@@ -19,12 +22,13 @@ export function createApp(db: Db) {
   app.route("/api/weather", weatherApi(db));
 
   /**
-   * For monitoring: succeeds if the server is up and can reach its database. Every station
-   * has been fetched since `fetched_at`; if that's over an hour or so ago, fetches are failing.
+   * For monitoring: succeeds if the server is up and can reach its database. Stations should be
+   * fetched every hour, so if many are `overdue` (two hours), fetches are failing.
    */
   app.get("/healthz", async (c) => {
-    const oldest = await db.oldestFetch();
-    return c.json({ ok: true, fetched_at: oldest && isoSeconds(oldest) });
+    const stations = await selectedStations(db, selection);
+    const overdue = stations.filter((s) => Date.now() - (s.lastFetchedAt?.getTime() ?? 0) > OVERDUE_MS);
+    return c.json({ ok: true, regions: selection.regions, stations: stations.length, overdue: overdue.length });
   });
 
   app.notFound((c) => c.json({ error: "not found" }, 404));

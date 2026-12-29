@@ -12,10 +12,14 @@ export const DEFAULT_BASE_URL = "https://api.weather.gov";
 // ---- Response shapes, validated at runtime ----------------------------------
 
 /** Measurements arrive as `{ unitCode, value }`, and are often null or missing. */
-const measure = z
-  .object({ value: z.number().nullish() })
-  .nullish()
-  .transform((m) => m?.value ?? null);
+const measurement = z.object({ unitCode: z.string().nullish(), value: z.number().nullish() }).nullish();
+
+/**
+ * A measurement that we expect in a certain unit. NWS doesn't promise which it uses, so in any
+ * other unit it's treated as missing: a gap is better than a number that's quietly wrong.
+ */
+const measure = (unit: string) =>
+  measurement.transform((m) => (m?.unitCode === unit ? (m.value ?? null) : null));
 
 const stationFeature = z
   .object({
@@ -24,12 +28,15 @@ const stationFeature = z
       stationIdentifier: z.string(),
       name: z.string(),
       timeZone: z.string().nullish(),
-      elevation: measure,
+      elevation: measure("wmoUnit:m"),
+      county: z.string().nullish(),
     }),
   })
   .transform(({ geometry, properties: p }) => ({
     id: p.stationIdentifier,
     name: p.name,
+    /** State or territory code. County ids start with it, e.g. .../zones/county/CAC081. */
+    region: /\/([A-Z]{2})C\d+$/.exec(p.county ?? "")?.[1] ?? null,
     timeZone: p.timeZone ?? null,
     elevationM: p.elevation,
     longitude: geometry?.coordinates[0] ?? null,
@@ -38,28 +45,46 @@ const stationFeature = z
 
 export type Station = z.output<typeof stationFeature>;
 
-/** Units are SI: degC, km/h, Pa, m, mm, percent. */
+/** The unit each measurement is stored in, and has always arrived in. */
+const UNITS = {
+  temperature: "wmoUnit:degC",
+  dewpoint: "wmoUnit:degC",
+  relativeHumidity: "wmoUnit:percent",
+  windDirection: "wmoUnit:degree_(angle)",
+  windSpeed: "wmoUnit:km_h-1",
+  windGust: "wmoUnit:km_h-1",
+  barometricPressure: "wmoUnit:Pa",
+  seaLevelPressure: "wmoUnit:Pa",
+  visibility: "wmoUnit:m",
+  precipitationLastHour: "wmoUnit:mm",
+  precipitationLast3Hours: "wmoUnit:mm",
+  precipitationLast6Hours: "wmoUnit:mm",
+  windChill: "wmoUnit:degC",
+  heatIndex: "wmoUnit:degC",
+} as const;
+const CLOUD_BASE_UNIT = "wmoUnit:m";
+
 const observation = z.object({
   timestamp: z.iso.datetime({ offset: true }).transform((s) => new Date(s)),
   textDescription: z.string().nullish(),
-  temperature: measure,
-  dewpoint: measure,
-  relativeHumidity: measure,
-  windDirection: measure,
-  windSpeed: measure,
-  windGust: measure,
-  barometricPressure: measure,
-  seaLevelPressure: measure,
-  visibility: measure,
-  precipitationLastHour: measure,
-  precipitationLast3Hours: measure,
-  precipitationLast6Hours: measure,
-  windChill: measure,
-  heatIndex: measure,
+  temperature: measure(UNITS.temperature),
+  dewpoint: measure(UNITS.dewpoint),
+  relativeHumidity: measure(UNITS.relativeHumidity),
+  windDirection: measure(UNITS.windDirection),
+  windSpeed: measure(UNITS.windSpeed),
+  windGust: measure(UNITS.windGust),
+  barometricPressure: measure(UNITS.barometricPressure),
+  seaLevelPressure: measure(UNITS.seaLevelPressure),
+  visibility: measure(UNITS.visibility),
+  precipitationLastHour: measure(UNITS.precipitationLastHour),
+  precipitationLast3Hours: measure(UNITS.precipitationLast3Hours),
+  precipitationLast6Hours: measure(UNITS.precipitationLast6Hours),
+  windChill: measure(UNITS.windChill),
+  heatIndex: measure(UNITS.heatIndex),
   /** The METAR this came from, if it did: readings between METARs have none. */
   rawMessage: z.string().nullish(),
   cloudLayers: z
-    .array(z.object({ amount: z.string(), base: measure }))
+    .array(z.object({ amount: z.string(), base: measure(CLOUD_BASE_UNIT) }))
     .nullish()
     .transform((layers) => (layers ?? []).map((l) => ({ amount: l.amount, base_m: l.base }))),
   presentWeather: z.array(z.unknown()).nullish().transform((w) => w ?? []),
@@ -69,6 +94,19 @@ const observation = z.object({
 export type Observation = z.output<typeof observation> & { raw: unknown };
 
 export const parseObservation = (raw: unknown): Observation => ({ ...observation.parse(raw), raw });
+
+/** Names the measurements that parseObservation dropped because of their unit, for the log. */
+function unexpectedUnits(raw: unknown): string[] {
+  const fields = raw as Record<string, unknown> & { cloudLayers?: { base?: unknown }[] | null };
+  const found = [
+    ...Object.entries(UNITS).map(([name, unit]) => ({ name, unit: unit as string, value: fields[name] })),
+    ...(fields.cloudLayers ?? []).map((l) => ({ name: "cloud base", unit: CLOUD_BASE_UNIT, value: l.base })),
+  ];
+  return found.flatMap(({ name, unit, value }) => {
+    const m = measurement.parse(value);
+    return m?.value == null || m.unitCode === unit ? [] : `${name} in ${m.unitCode ?? "no unit"} instead of ${unit}`;
+  });
+}
 
 const point = z.object({ properties: z.object({ observationStations: z.string() }) });
 const stationList = z.object({ features: z.array(stationFeature) });
@@ -86,11 +124,24 @@ export class NwsClient {
   readonly #baseUrl: string;
   readonly #userAgent: string;
   readonly #retryBaseMs: number;
+  readonly #minGapMs: number;
+  #nextRequestAt = 0;
 
-  constructor(opts: { baseUrl: string; userAgent: string; retryBaseMs?: number }) {
+  constructor(opts: { baseUrl: string; userAgent: string; retryBaseMs?: number; minGapMs?: number }) {
     this.#baseUrl = opts.baseUrl.replace(/\/+$/, "");
     this.#userAgent = opts.userAgent;
     this.#retryBaseMs = opts.retryBaseMs ?? 1000;
+    this.#minGapMs = opts.minGapMs ?? 1000;
+  }
+
+  /**
+   * Keeps us to one request a second. NWS doesn't publish its limit; the Aviation Weather
+   * Center, also part of NWS, allows 100 a minute.
+   */
+  async #waitForTurn() {
+    const at = Math.max(Date.now(), this.#nextRequestAt);
+    this.#nextRequestAt = at + this.#minGapMs;
+    await sleep(at - Date.now());
   }
 
   /**
@@ -102,6 +153,7 @@ export class NwsClient {
     let lastError: unknown;
     for (let attempt = 0; attempt < 4; attempt++) {
       if (attempt > 0) await sleep(this.#retryBaseMs * 2 ** attempt);
+      await this.#waitForTurn();
 
       let res: Response, body: string;
       try {
@@ -144,6 +196,7 @@ export class NwsClient {
    */
   async observationsSince(stationId: string, since: Date): Promise<Observation[]> {
     const out: Observation[] = [];
+    const dropped = new Map<string, number>();
     let url: string | null | undefined =
       `/stations/${encodeURIComponent(stationId)}/observations?start=${isoSeconds(since)}`;
     while (url) {
@@ -154,10 +207,14 @@ export class NwsClient {
       for (const { properties: raw } of page.features) {
         const obs = parseObservation(raw);
         if (obs.timestamp < since) reachedEnd = true;
-        else out.push(obs);
+        else {
+          out.push(obs);
+          for (const what of unexpectedUnits(raw)) dropped.set(what, (dropped.get(what) ?? 0) + 1);
+        }
       }
       url = reachedEnd ? null : page.pagination?.next;
     }
+    for (const [what, n] of dropped) console.warn(`warning: ${stationId}: ignored ${n} readings of ${what}`);
     return out;
   }
 }

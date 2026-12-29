@@ -102,10 +102,17 @@ export interface Db {
    * Returns how many were new or revised.
    */
   upsertObservations(stationId: string, observations: Observation[], fetchedAt?: Date): Promise<number>;
-  /** When the least recently fetched station was fetched; null if any never was, or there are none. */
-  oldestFetch(): Promise<Date | null>;
+  /** Records the stations currently in the station list, adding any we don't have. */
+  listStations(stations: Station[], at: Date): Promise<void>;
+  /** When each region's stations were last listed. */
+  regionsListedAt(): Promise<Map<string, Date>>;
+  /** The stations in these regions, as of the last time each was listed, and any with these ids. */
+  stationsToFetch(regions: string[], ids: string[]): Promise<{ id: string; lastFetchedAt: Date | null }[]>;
   /** A station's observations, oldest first; optionally only from <= time < to. */
   observations(stationId: string, range?: TimeRange): Promise<ObservationRow[]>;
+  /** The dates each station has observations for. Fast, unlike summary. */
+  dateRanges(): Promise<Omit<StationSummary, "count">[]>;
+  /** Counts every observation, so it's slow once there are many. */
   summary(): Promise<StationSummary[]>;
   close(): Promise<void>;
 }

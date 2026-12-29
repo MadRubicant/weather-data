@@ -80,6 +80,8 @@ export const MIGRATIONS: (string | ((db: DatabaseSync, archive: RawArchive) => v
     }
     db.exec("ALTER TABLE observations DROP COLUMN raw_json");
   },
+  `ALTER TABLE stations ADD COLUMN region TEXT;     -- state or territory code
+   ALTER TABLE stations ADD COLUMN listed_at TEXT;  -- when it was last in the station list`,
 ];
 
 const toDate = (text: string | null) => (text === null ? null : new Date(text));
@@ -125,20 +127,21 @@ export class SqliteDb implements Db {
   async upsertStation(s: Station) {
     this.#db
       .prepare(
-        `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, time_zone)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, time_zone, region)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(station_id) DO UPDATE SET
            name = excluded.name, latitude = excluded.latitude, longitude = excluded.longitude,
-           elevation_m = excluded.elevation_m, time_zone = excluded.time_zone`,
+           elevation_m = excluded.elevation_m, time_zone = excluded.time_zone,
+           region = coalesce(region, excluded.region)`,
       )
-      .run(s.id, s.name, s.latitude, s.longitude, s.elevationM, s.timeZone);
+      .run(s.id, s.name, s.latitude, s.longitude, s.elevationM, s.timeZone, s.region);
   }
 
   async stations() {
     return this.#db
       .prepare(
         `SELECT station_id AS id, name, latitude, longitude,
-                elevation_m AS elevationM, time_zone AS timeZone
+                elevation_m AS elevationM, time_zone AS timeZone, region
          FROM stations ORDER BY station_id`,
       )
       .all() as Station[];
@@ -187,13 +190,39 @@ export class SqliteDb implements Db {
     return count;
   }
 
-  async oldestFetch() {
-    const row = this.#db
+  async listStations(stations: Station[], at: Date) {
+    this.#transaction(() => {
+      const upsert = this.#db.prepare(
+        `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, region, listed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(station_id) DO UPDATE SET region = excluded.region, listed_at = excluded.listed_at`,
+      );
+      for (const s of stations) {
+        upsert.run(s.id, s.name, s.latitude, s.longitude, s.elevationM, s.region, isoSeconds(at));
+      }
+    });
+  }
+
+  async regionsListedAt() {
+    const rows = this.#db
+      .prepare("SELECT region, max(listed_at) AS at FROM stations WHERE listed_at IS NOT NULL GROUP BY region")
+      .all() as { region: string; at: string }[];
+    return new Map(rows.map((r) => [r.region, new Date(r.at)]));
+  }
+
+  async stationsToFetch(regions: string[], ids: string[]) {
+    const rows = this.#db
       .prepare(
-        "SELECT CASE WHEN count(*) = count(last_fetched_at) THEN min(last_fetched_at) END AS oldest FROM stations",
+        `SELECT s.station_id AS id, s.last_fetched_at AS at
+         FROM stations s
+         LEFT JOIN (SELECT region, max(listed_at) AS listed_at FROM stations GROUP BY region) latest
+           ON latest.region = s.region AND latest.listed_at = s.listed_at
+         WHERE latest.region IN (SELECT value FROM json_each(?))
+            OR s.station_id IN (SELECT value FROM json_each(?))
+         ORDER BY id`,
       )
-      .get() as { oldest: string | null };
-    return toDate(row.oldest);
+      .all(JSON.stringify(regions), JSON.stringify(ids)) as { id: string; at: string | null }[];
+    return rows.map((r) => ({ id: r.id, lastFetchedAt: toDate(r.at) }));
   }
 
   async observations(stationId: string, range?: TimeRange) {
@@ -206,6 +235,18 @@ export class SqliteDb implements Db {
       )
       .all(stationId, ...(range ? [isoSeconds(range.from), isoSeconds(range.to)] : [])) as (Omit<ObservationRow, "observed_at"> & { observed_at: string })[];
     return rows.map((r) => ({ ...r, observed_at: new Date(r.observed_at) }) as ObservationRow);
+  }
+
+  async dateRanges() {
+    const rows = this.#db
+      .prepare(
+        `SELECT station_id AS id, name,
+                (SELECT min(observed_at) FROM observations o WHERE o.station_id = s.station_id) AS first,
+                (SELECT max(observed_at) FROM observations o WHERE o.station_id = s.station_id) AS last
+         FROM stations s ORDER BY station_id`,
+      )
+      .all() as { id: string; name: string; first: string | null; last: string | null }[];
+    return rows.map((r) => ({ ...r, first: toDate(r.first), last: toDate(r.last) }));
   }
 
   async summary() {

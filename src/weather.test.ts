@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gzipSync } from "node:zlib";
 import { after, test, type TestContext } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { MEASUREMENTS, MEASUREMENT_COLUMNS, describeDb, openDb, type Db } from "./db/index.ts";
@@ -14,6 +15,7 @@ import { keepFresh } from "./ingest.ts";
 import { NwsClient, type Observation, type Station } from "./nws.ts";
 import { RawArchive, rawHash } from "./raw.ts";
 import { createApp } from "./server.ts";
+import { downloadStationList, parseRegions, parseStationIds } from "./stations.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "weather-test-"));
 after(() => rmSync(scratch, { recursive: true }));
@@ -28,11 +30,11 @@ async function fakeNws(t: TestContext, handler: RequestListener) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { baseUrl, client: new NwsClient({ baseUrl, userAgent: "test", retryBaseMs: 1 }) };
+  return { baseUrl, client: new NwsClient({ baseUrl, userAgent: "test", retryBaseMs: 1, minGapMs: 0 }) };
 }
 
 const feature = (timestamp: string, extra = {}) => ({ properties: { timestamp, ...extra } });
-const KSEA: Station = { id: "KSEA", name: "Sea-Tac", timeZone: null, elevationM: 130, latitude: 47.4, longitude: -122.3 };
+const KSEA: Station = { id: "KSEA", name: "Sea-Tac", region: "WA", timeZone: null, elevationM: 130, latitude: 47.4, longitude: -122.3 };
 
 test("follows pages and stops at the requested start time", async (t) => {
   let requests = 0;
@@ -177,22 +179,42 @@ for (const [name, open] of Object.entries(backends)) {
     await db.upsertStation(KSEA);
     await assert.rejects(db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z")]));
     assert.equal((await db.observations("KSEA")).length, 0);
-    assert.equal(await db.oldestFetch(), null);
+    assert.equal(await db.latestObservation("KSEA"), null);
   });
 
-  test(`${name}: knows when the least recently fetched station was fetched`, async () => {
+  test(`${name}: fetches the stations in the latest list for the chosen regions`, async () => {
     const db = await open();
-    assert.equal(await db.oldestFetch(), null); // no stations
-    await db.upsertStation(KSEA);
-    await db.upsertStation({ ...KSEA, id: "KBFI" });
-    const before = Date.now() - 1000; // SQLite stores whole seconds
-    await db.upsertObservations("KSEA", []);
-    assert.equal(await db.oldestFetch(), null); // KBFI never was
-    await db.upsertObservations("KBFI", []);
-    const oldest = (await db.oldestFetch())!.getTime();
-    assert.ok(oldest >= before && oldest <= Date.now() + 1000);
-    await db.upsertStation(KSEA); // re-adding a station doesn't forget it
-    assert.ok(await db.oldestFetch());
+    const at = (id: string, region: string): Station => ({ ...KSEA, id, region });
+    const ids = async (...regions: string[]) => (await db.stationsToFetch(regions, [])).map((s) => s.id);
+    await db.upsertStation({ ...KSEA, region: null }); // from before there were lists
+    assert.deepEqual(await ids("WA"), []);
+
+    const day1 = new Date("2026-12-01T00:00:00Z"), day2 = new Date("2026-12-02T00:00:00Z");
+    await db.listStations([at("KSFO", "CA"), at("KOLD", "CA"), at("KSEA", "WA"), at("TJSJ", "PR")], day1);
+    assert.deepEqual(await ids("CA"), ["KOLD", "KSFO"]);
+    assert.deepEqual(await ids("CA", "PR"), ["KOLD", "KSFO", "TJSJ"]);
+    assert.deepEqual(await ids(), []);
+
+    await db.listStations([at("KSFO", "CA"), at("KNEW", "CA")], day2); // KOLD is gone; WA isn't updated
+    assert.deepEqual(await ids("CA", "WA"), ["KNEW", "KSEA", "KSFO"]);
+    assert.deepEqual(await db.regionsListedAt(), new Map([["CA", day2], ["WA", day1], ["PR", day1]]));
+    assert.ok((await db.stations()).some((s) => s.id === "KOLD"));
+
+    // By id: one in a region too, one in no region, one that's no longer listed, one we don't have.
+    await db.upsertStation({ ...KSEA, id: "KXYZ", region: null });
+    const byId = await db.stationsToFetch(["CA"], ["KNEW", "KXYZ", "KOLD", "KNOPE"]);
+    assert.deepEqual(byId.map((s) => s.id), ["KNEW", "KOLD", "KSFO", "KXYZ"]);
+    assert.deepEqual((await db.stationsToFetch([], ["KSEA"])).map((s) => s.id), ["KSEA"]);
+
+    // Looking a station up can't move it to another region, or forget that it's listed.
+    await db.upsertStation({ ...at("KSFO", "NV"), name: "San Francisco", timeZone: "America/Los_Angeles" });
+    await db.upsertObservations("KSFO", [], day2);
+    assert.deepEqual(await db.stationsToFetch(["CA"], []), [
+      { id: "KNEW", lastFetchedAt: null },
+      { id: "KSFO", lastFetchedAt: day2 },
+    ]);
+    const sfo = (await db.stations()).find((s) => s.id === "KSFO")!;
+    assert.deepEqual([sfo.name, sfo.region], ["San Francisco", "CA"]);
   });
 }
 
@@ -397,11 +419,11 @@ for (const [name, open] of Object.entries(backends)) {
         {
           station: "KSEA",
           name: "Sea-Tac",
+          region: "WA",
           latitude: 47.4,
           longitude: -122.3,
           elevation_m: 130,
           time_zone: null,
-          observation_count: 2,
           first_observed_at: "2026-12-01T00:00:00Z",
           last_observed_at: "2026-12-02T00:00:00Z",
         },
@@ -410,43 +432,141 @@ for (const [name, open] of Object.entries(backends)) {
   });
 }
 
-/** Runs keepFresh for a moment, and returns which stations it fetched. */
-async function fetchedOnStartup(t: TestContext, db: Db): Promise<string[]> {
+const CA = ["KBAD", "KOAK", "KSFO"].map((id): Station => ({ ...KSEA, id, region: "CA" }));
+
+/** Runs the fetcher for a moment. Returns the stations it fetched observations for, in order. */
+async function runFetcher(t: TestContext, db: Db, { regions = ["CA"], stations = [] as string[], list = async () => [...CA, KSEA] } = {}) {
   const fetched: string[] = [];
-  const { client } = await fakeNws(t, (req, res) => {
-    const id = req.url!.split("/")[2]!;
-    fetched.push(id);
+  const { client: nws } = await fakeNws(t, (req, res) => {
+    const [, , id, observations] = req.url!.split("/");
+    if (observations) fetched.push(id!);
     if (id === "KBAD") res.statusCode = 404;
-    res.end(JSON.stringify({ features: [feature(new Date().toISOString())] }));
+    res.end(
+      JSON.stringify(
+        observations
+          ? { features: [feature(new Date().toISOString())] }
+          : { properties: { stationIdentifier: id, name: `${id} Airport`, timeZone: "America/Los_Angeles" } },
+      ),
+    );
   });
-  await assert.rejects(keepFresh(db, client, new RawArchive(tempDir()), AbortSignal.timeout(300)), { name: "AbortError" });
-  return fetched;
+  const log = (["log", "warn", "error"] as const).map((k) => t.mock.method(console, k, () => {}));
+  await keepFresh({ db, nws, archive: new RawArchive(tempDir()), selection: { regions, stations }, stationList: list, signal: AbortSignal.timeout(400) });
+  const lines = log.flatMap((m) => m.mock.calls.map((c) => String(c.arguments[0])));
+  log.forEach((m) => m.mock.restore());
+  return { fetched, lines };
 }
 
-test("startup fetches everything if any data is over an hour old, and otherwise waits", async (t) => {
-  t.mock.method(console, "log", () => {});
+test("the fetcher catches up on overdue stations in its regions, then waits", async (t) => {
   const db = memoryDb();
-  await db.upsertStation(KSEA);
-  await db.upsertStation({ ...KSEA, id: "KBFI" });
-  assert.deepEqual(await fetchedOnStartup(t, db), ["KBFI", "KSEA"]); // never fetched
-  assert.deepEqual(await fetchedOnStartup(t, db), []); // just fetched
+  await db.upsertStation({ ...KSEA, region: null });
+  const first = await runFetcher(t, db);
+  assert.deepEqual(first.fetched, ["KOAK", "KSFO"]); // KBAD fails on lookup, without stopping the rest
+  assert.equal(first.lines.filter((l) => /^KBAD: fetch failed: .*404/.test(l)).length, 1); // not in a loop
+  const stations = new Map((await db.stations()).map((s) => [s.id, s]));
+  assert.equal(stations.get("KSFO")!.name, "KSFO Airport");
+  assert.equal(stations.get("KSEA")!.region, "WA"); // known now, but not fetched
 
-  const ago = (minutes: number) => t.mock.method(db, "oldestFetch", async () => new Date(Date.now() - minutes * 60_000));
-  ago(59);
-  assert.deepEqual(await fetchedOnStartup(t, db), []);
-  ago(61);
-  assert.deepEqual(await fetchedOnStartup(t, db), ["KBFI", "KSEA"]);
+  // After a restart, the list is still current and nothing that worked is due.
+  const noList = async () => assert.fail("shouldn't download the list again");
+  const second = await runFetcher(t, db, { list: noList });
+  assert.deepEqual(second.fetched, []);
+  assert.ok(!second.lines.some((l) => l.includes("shouldn't")));
+
+  // The one that's been waiting longest goes first.
+  await db.upsertObservations("KSFO", [], new Date(Date.now() - 3 * 3_600_000));
+  await db.upsertObservations("KOAK", [], new Date(Date.now() - 2 * 3_600_000));
+  assert.deepEqual((await runFetcher(t, db, { list: noList })).fetched, ["KSFO", "KOAK"]);
 });
 
-test("one station failing doesn't stop the others, and it still counts as stale", async (t) => {
-  t.mock.method(console, "log", () => {});
-  t.mock.method(console, "error", () => {});
+test("stations chosen by id are fetched on top of the regions, or on their own", async (t) => {
+  const both = await runFetcher(t, memoryDb(), { stations: ["KSEA", "KSFO", "KNEW"] });
+  assert.deepEqual(both.fetched.sort(), ["KNEW", "KOAK", "KSEA", "KSFO"]); // each once
+
   const db = memoryDb();
-  await db.upsertStation({ ...KSEA, id: "KBAD" });
-  await db.upsertStation(KSEA);
-  assert.deepEqual(await fetchedOnStartup(t, db), ["KBAD", "KSEA"]);
-  assert.deepEqual((await db.summary()).map((s) => s.count), [0, 1]);
-  assert.equal(await db.oldestFetch(), null);
+  const alone = await runFetcher(t, db, { regions: [], stations: ["KSEA"], list: async () => assert.fail("not needed") });
+  assert.deepEqual(alone.fetched, ["KSEA"]);
+  assert.ok(!alone.lines.some((l) => /warning|not needed/.test(l)));
+  assert.equal((await db.stations())[0]!.name, "KSEA Airport");
+});
+
+test("an empty selection fetches nothing, and warns", async (t) => {
+  const { fetched, lines } = await runFetcher(t, memoryDb(), { regions: [] });
+  assert.deepEqual(fetched, []);
+  assert.match(lines.join(), /warning: FETCH_REGIONS and FETCH_STATIONS are empty/);
+});
+
+test("if the station list is unavailable or useless, the stations we have are still fetched", async (t) => {
+  for (const list of [() => Promise.reject(new Error("down")), async () => [KSEA]]) {
+    const db = memoryDb();
+    await db.listStations(CA.slice(1), new Date("2026-12-01T00:00:00Z"));
+    const { fetched, lines } = await runFetcher(t, db, { list });
+    assert.deepEqual(fetched, ["KOAK", "KSFO"]);
+    assert.match(lines.join("\n"), /could not update the station list/);
+  }
+});
+
+test("parses region and station lists", () => {
+  assert.deepEqual(parseStationIds(" ksea, K1O2 KSEA"), ["KSEA", "K1O2"]);
+  assert.throws(() => parseStationIds("KSEA;KBFI"), /not a station id/);
+  assert.deepEqual(parseRegions(" ca, OR pr,,CA "), ["CA", "OR", "PR"]);
+  assert.deepEqual(parseRegions(""), []);
+  assert.throws(() => parseRegions("CA,CAL,XX"), /CAL, XX/);
+});
+
+test("reads the station list", async (t) => {
+  const station = (icaoId: string | null, country: string, state: string, siteType = ["METAR", "TAF"]) =>
+    ({ id: "x", icaoId, site: "Somewhere", lat: 1, lon: 2, elev: 3, country, state, siteType });
+  const list = [
+    station("KSFO", "US", "CA"),
+    station("TJSJ", "PR", ""),
+    station("PMDY", "UM", "MQ"),
+    station("XXCA", "MX", "CA"), // a CA that isn't California
+    station("KTAF", "US", "CA", ["TAF"]),
+    station(null, "US", "CA"),
+  ];
+  const { baseUrl } = await fakeNws(t, (_req, res) => res.end(gzipSync(JSON.stringify(list))));
+  const stations = await downloadStationList("test", baseUrl);
+  assert.deepEqual(stations.map((s) => [s.id, s.region]), [["KSFO", "CA"], ["TJSJ", "PR"], ["PMDY", "UM"]]);
+});
+
+test("a measurement in an unexpected unit is dropped and logged, and the rest is kept", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const wind = { unitCode: "wmoUnit:m_s-1", value: 10 };
+  const reading = (minute: number) =>
+    feature(`2026-12-01T00:0${minute}:00Z`, {
+      windSpeed: wind,
+      windGust: { unitCode: "wmoUnit:m_s-1", value: null }, // nothing lost, so nothing to say
+      temperature: { unitCode: "wmoUnit:degC", value: 8 },
+      visibility: { value: 100 },
+      cloudLayers: [{ amount: "FEW", base: { unitCode: "wmoUnit:ft", value: 900 } }],
+    });
+  const { client } = await fakeNws(t, (_req, res) => res.end(JSON.stringify({ features: [reading(2), reading(1)] })));
+  const [o] = await client.observationsSince("KSEA", new Date("2026-12-01T00:00:00Z"));
+  assert.deepEqual([o!.windSpeed, o!.temperature, o!.visibility], [null, 8, null]);
+  assert.deepEqual(o!.cloudLayers, [{ amount: "FEW", base_m: null }]);
+  assert.deepEqual((o!.raw as { windSpeed: unknown }).windSpeed, wind); // so it can be recovered
+  assert.deepEqual(warn.mock.calls.map((c) => c.arguments[0]), [
+    "warning: KSEA: ignored 2 readings of windSpeed in wmoUnit:m_s-1 instead of wmoUnit:km_h-1",
+    "warning: KSEA: ignored 2 readings of visibility in no unit instead of wmoUnit:m",
+    "warning: KSEA: ignored 2 readings of cloud base in wmoUnit:ft instead of wmoUnit:m",
+  ]);
+});
+
+test("requests are spaced out", async (t) => {
+  const { baseUrl } = await fakeNws(t, (_req, res) => res.end('{"features":[]}'));
+  const nws = new NwsClient({ baseUrl, userAgent: "test", minGapMs: 100 });
+  const start = performance.now();
+  await Promise.all([1, 2, 3, 4].map(() => nws.observationsSince("KSEA", new Date())));
+  assert.ok(performance.now() - start >= 290);
+});
+
+test("healthz counts the stations that are overdue", async () => {
+  const db = memoryDb();
+  await db.listStations(CA, new Date());
+  await db.upsertObservations("KSFO", []);
+  await db.upsertObservations("KOAK", [], new Date(Date.now() - 3 * 3_600_000));
+  const res = await createApp(db, { regions: ["CA"], stations: ["KNOPE"] }).request("/healthz");
+  assert.deepEqual(await res.json(), { ok: true, regions: ["CA"], stations: 4, overdue: 3 });
 });
 
 test("API explains bad requests", async () => {
@@ -459,7 +579,7 @@ test("API explains bad requests", async () => {
     ["station=KSEA&from=2026-12-02&to=2026-12-01", 400, /^from: must be before/],
     ["station=KSEA&from=2024-01-01&to=2025-01-02", 400, /at most 366 days/],
     ["station=KSEA&from=2024-01-01&to=2025-01-01", 200, /^undefined$/], // exactly the limit
-    ["station=NOPE", 404, /NOPE isn't tracked/],
+    ["station=NOPE", 404, /NOPE isn't in the database/],
   ];
   for (const [query, status, error] of cases) {
     const res = await createApp(db).request(`/api/weather/observations?${query}`);

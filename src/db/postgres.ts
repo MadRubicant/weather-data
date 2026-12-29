@@ -79,6 +79,9 @@ export const MIGRATIONS: (string | ((client: Queryable, archive: RawArchive) => 
     }
     await client.query("ALTER TABLE observations ALTER COLUMN raw_hash SET NOT NULL");
   },
+  `ALTER TABLE stations
+     ADD COLUMN region    text,         -- state or territory code
+     ADD COLUMN listed_at timestamptz   -- when it was last in the station list`,
 ];
 
 // Any fixed number works; it only has to be the same in every process that migrates.
@@ -177,19 +180,20 @@ export class PostgresDb implements Db {
 
   async upsertStation(s: Station) {
     await this.#pool.query(
-      `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, time_zone)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, time_zone, region)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (station_id) DO UPDATE SET
          name = excluded.name, latitude = excluded.latitude, longitude = excluded.longitude,
-         elevation_m = excluded.elevation_m, time_zone = excluded.time_zone`,
-      [s.id, s.name, s.latitude, s.longitude, s.elevationM, s.timeZone],
+         elevation_m = excluded.elevation_m, time_zone = excluded.time_zone,
+         region = coalesce(stations.region, excluded.region)`,
+      [s.id, s.name, s.latitude, s.longitude, s.elevationM, s.timeZone, s.region],
     );
   }
 
   stations() {
     return this.#rows<Station>(
       `SELECT station_id AS id, name, latitude, longitude,
-              elevation_m AS "elevationM", time_zone AS "timeZone"
+              elevation_m AS "elevationM", time_zone AS "timeZone", region
        FROM stations ORDER BY station_id`,
     );
   }
@@ -236,11 +240,36 @@ export class PostgresDb implements Db {
     return count;
   }
 
-  async oldestFetch() {
-    const [row] = await this.#rows<{ oldest: Date | null }>(
-      "SELECT CASE WHEN count(*) = count(last_fetched_at) THEN min(last_fetched_at) END AS oldest FROM stations",
+  async listStations(stations: Station[], at: Date) {
+    await this.#transaction(async (client) => {
+      for (const s of stations) {
+        await client.query(
+          `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, region, listed_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (station_id) DO UPDATE SET region = excluded.region, listed_at = excluded.listed_at`,
+          [s.id, s.name, s.latitude, s.longitude, s.elevationM, s.region, at],
+        );
+      }
+    });
+  }
+
+  async regionsListedAt() {
+    const rows = await this.#rows<{ region: string; at: Date }>(
+      "SELECT region, max(listed_at) AS at FROM stations WHERE listed_at IS NOT NULL GROUP BY region",
     );
-    return row!.oldest;
+    return new Map(rows.map((r) => [r.region, r.at]));
+  }
+
+  stationsToFetch(regions: string[], ids: string[]) {
+    return this.#rows<{ id: string; lastFetchedAt: Date | null }>(
+      `SELECT s.station_id AS id, s.last_fetched_at AS "lastFetchedAt"
+       FROM stations s
+       LEFT JOIN (SELECT region, max(listed_at) AS listed_at FROM stations GROUP BY region) latest
+         ON latest.region = s.region AND latest.listed_at = s.listed_at
+       WHERE latest.region = ANY($1) OR s.station_id = ANY($2)
+       ORDER BY id`,
+      [regions, ids],
+    );
   }
 
   observations(stationId: string, range?: TimeRange) {
@@ -250,6 +279,15 @@ export class PostgresDb implements Db {
        WHERE station_id = $1 ${range ? "AND observed_at >= $2 AND observed_at < $3" : ""}
        ORDER BY observed_at`,
       range ? [stationId, range.from, range.to] : [stationId],
+    );
+  }
+
+  dateRanges() {
+    return this.#rows<Omit<StationSummary, "count">>(
+      `SELECT station_id AS id, name,
+              (SELECT min(observed_at) FROM observations o WHERE o.station_id = s.station_id) AS first,
+              (SELECT max(observed_at) FROM observations o WHERE o.station_id = s.station_id) AS last
+       FROM stations s ORDER BY station_id`,
     );
   }
 

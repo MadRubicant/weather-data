@@ -3,10 +3,11 @@ import { existsSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { Command, InvalidArgumentError, Option } from "commander";
 import { describeDb, openDb, type Db } from "./db/index.ts";
-import { fetchStation, keepFresh } from "./ingest.ts";
+import { errorLine, fetchStation, keepFresh } from "./ingest.ts";
 import { DEFAULT_BASE_URL, NwsClient, isoSeconds } from "./nws.ts";
 import { RawArchive } from "./raw.ts";
 import { createApp } from "./server.ts";
+import { downloadStationList, parseRegions, parseStationIds, type Selection } from "./stations.ts";
 
 // Each environment keeps its settings in a .env file (see .env.example).
 // Variables that are already set win over the file.
@@ -17,6 +18,15 @@ function number(value: string): number {
   if (value.trim() === "" || !Number.isFinite(n)) throw new InvalidArgumentError("Not a number.");
   return n;
 }
+
+/** Makes commander report a parser's errors as bad arguments. */
+const argument = <T>(parse: (value: string) => T) => (value: string): T => {
+  try {
+    return parse(value);
+  } catch (e) {
+    throw new InvalidArgumentError(errorLine(e));
+  }
+};
 
 const program = new Command("weather-data")
   .description("Pull weather observations from the National Weather Service into a database.")
@@ -46,18 +56,6 @@ async function withDb(fn: (db: Db) => Promise<void>) {
   }
 }
 
-/** Looks up stations and starts tracking them; returns their canonical ids. */
-async function track(db: Db, nws: NwsClient, ids: string[]): Promise<string[]> {
-  const tracked = [];
-  for (const id of ids) {
-    const s = await nws.station(id.toUpperCase());
-    await db.upsertStation(s);
-    console.log(`tracking ${s.id} (${s.name})`);
-    tracked.push(s.id);
-  }
-  return tracked;
-}
-
 program
   .command("find")
   .description("list observation stations near a latitude/longitude, nearest first")
@@ -72,28 +70,17 @@ program
   });
 
 program
-  .command("add")
-  .description("start tracking stations, e.g. KSEA KBFI")
-  .argument("<stations...>")
-  .action((ids: string[]) =>
-    withDb(async (db) => {
-      await track(db, client(), ids);
-    }),
-  );
-
-program
   .command("fetch")
-  .description("fetch new observations for tracked stations, or just the ones named")
-  .argument("[stations...]")
+  .description("fetch some stations' new observations once, wherever they are, e.g. KSEA KBFI")
+  .argument("<stations...>")
   .option("--backfill-days <n>", "how far back to go for a station with no data yet (NWS keeps ~7)", number, 7)
-  .action((named: string[], { backfillDays }: { backfillDays: number }) =>
+  .action((ids: string[], { backfillDays }: { backfillDays: number }) =>
     withDb(async (db) => {
       const nws = client();
-      const ids = named.length ? await track(db, nws, named) : (await db.stations()).map((s) => s.id);
-      // Not an error: a newly deployed server has no stations yet.
-      if (ids.length === 0) console.log("no stations tracked yet: start with `add <STATION>`, e.g. `add KSEA`");
       for (const id of ids) {
-        await fetchStation(db, nws, id, backfillDays);
+        const s = await nws.station(id.toUpperCase());
+        await db.upsertStation(s);
+        console.log(`${s.id} (${s.name}): ${await fetchStation(db, nws, s.id, backfillDays)} new or revised observations`);
       }
     }),
   );
@@ -114,15 +101,34 @@ program
 
 program
   .command("serve")
-  .description("run the web server, keeping the data at most an hour old")
+  .description("run the web server, and fetch the chosen states and stations about once an hour")
+  .addOption(
+    new Option("--regions <codes>", "states and territories to fetch, e.g. CA,OR,PR; none if empty")
+      .env("FETCH_REGIONS")
+      .default([], "none")
+      .argParser(argument(parseRegions)),
+  )
+  .addOption(
+    new Option("--stations <ids>", "stations to fetch as well, wherever they are, e.g. KSEA,KBFI")
+      .env("FETCH_STATIONS")
+      .default([], "none")
+      .argParser(argument(parseStationIds)),
+  )
   .addOption(new Option("--port <n>", "port to listen on").env("PORT").default(3000).argParser(number))
   .addOption(new Option("--host <address>", "address to listen on").env("HOST").default("127.0.0.1"))
-  .action(async ({ port, host }: { port: number; host: string }) => {
+  .action(async ({ port, host, regions, stations }: { port: number; host: string } & Selection) => {
+    const selection = { regions, stations };
     // Never closed: this runs until the process is stopped.
     const db = await openDb(globals().db, archive());
-    const server = serve({ fetch: createApp(db).fetch, port, hostname: host }, () => {
+    const server = serve({ fetch: createApp(db, selection).fetch, port, hostname: host }, () => {
       console.log(`listening on http://${host}:${port} (database: ${describeDb(globals().db)})`);
-      void keepFresh(db, client(), archive());
+      void keepFresh({
+        db,
+        nws: client(),
+        archive: archive(),
+        selection,
+        stationList: () => downloadStationList(globals().userAgent),
+      });
     });
     server.on("error", (e) => {
       console.error(`error: ${e.message}`);
