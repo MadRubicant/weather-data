@@ -185,9 +185,18 @@ importers:
 
   .:
     dependencies:
+      '@hono/node-server':
+        specifier: ^2.2.0
+        version: 2.2.0(hono@5.0.6)
+      '@hono/zod-validator':
+        specifier: ^0.9.3
+        version: 0.9.3(hono@5.0.6)(zod@4.6.7)
       commander:
         specifier: ^15.1.0
         version: 15.1.0
+      hono:
+        specifier: ^5.0.6
+        version: 5.0.6
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -212,6 +221,18 @@ packages:
 
   '@electric-sql/pglite@0.6.4':
     resolution: {integrity: sha512-iRuBmkwJ0/vjJ9YQDJC1kk5s1eZI+hiNE9bvLXF7FaO0nvLyYc31l4sek+oDmBkBYz8rJp/XK6gg3SnTdNs0vQ==}
+
+  '@hono/node-server@2.2.0':
+    resolution: {integrity: sha512-eRiJ2DMgLE5RPSUmU/MApJpXf5TqK3RnGdqXldPExzX/90FdXN4o92r4TDSXowMSEJ6HSNJB6XfBiuiGsqdP4g==}
+    engines: {node: '>=22.12.0'}
+    peerDependencies:
+      hono: ^4 || ^5.0.0-0
+
+  '@hono/zod-validator@0.9.3':
+    resolution: {integrity: sha512-QSFMEU++rM9Y8RYI1KWR7kvHEgC/uIRHsVDYijJ8I1VIyCz9H4nv/x6gC05WhYJeJ5340cgbS9HqD/cpxBv13Q==}
+    peerDependencies:
+      hono: '>=4.11.2'
+      zod: ^3.25.0 || ^4.0.0
 
   '@types/node@26.6.12':
     resolution: {integrity: sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==}
@@ -349,6 +370,10 @@ packages:
     resolution: {integrity: sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ==}
     engines: {node: '>=22.12.0'}
 
+  hono@5.0.6:
+    resolution: {integrity: sha512-1mYlei4WmYX7vg/+hN1Ok4MLmC2U6quQBOG4xBfwVIuAzmfWMckdF8N7oNqRNZrsGLF7iuhMvvxt660gf/C5SQ==}
+    engines: {node: '>=22.12.0'}
+
   pg-cloudflare@1.4.1:
     resolution: {integrity: sha512-6PQbsFWZcp9EmJEwy5cGQ2La+AMWpP46lgbb8X+U/XsHIUweYDNCpeuKck5RxL2MdVFi7krbbEi5nX4Zh7JhrQ==}
 
@@ -421,6 +446,15 @@ packages:
 snapshots:
 
   '@electric-sql/pglite@0.6.4': {}
+
+  '@hono/node-server@2.2.0(hono@5.0.6)':
+    dependencies:
+      hono: 5.0.6
+
+  '@hono/zod-validator@0.9.3(hono@5.0.6)(zod@4.6.7)':
+    dependencies:
+      hono: 5.0.6
+      zod: 4.6.7
 
   '@types/node@26.6.12':
     dependencies:
@@ -496,6 +530,8 @@ snapshots:
     optional: true
 
   commander@15.1.0: {}
+
+  hono@5.0.6: {}
 
   pg-cloudflare@1.4.1:
     optional: true

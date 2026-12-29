@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { existsSync, writeFileSync } from "node:fs";
+import { serve } from "@hono/node-server";
 import { Command, InvalidArgumentError, Option } from "commander";
 import { describeDb, openDb, type Db } from "./db/index.ts";
 import { renderHtml } from "./export.ts";
 import { DEFAULT_BASE_URL, NwsClient, isoSeconds } from "./nws.ts";
+import { createApp } from "./server.ts";
 
 const HOUR = 3_600_000;
 
@@ -127,6 +129,27 @@ program
       console.log(`wrote ${output} (${Math.round(Buffer.byteLength(html) / 1024)} KB)`);
     }),
   );
+
+program
+  .command("serve")
+  .description("run the web server")
+  .addOption(new Option("--port <n>", "port to listen on").env("PORT").default(3000).argParser(number))
+  .addOption(new Option("--host <address>", "address to listen on").env("HOST").default("127.0.0.1"))
+  .action(async ({ port, host }: { port: number; host: string }) => {
+    // Never closed: this runs until the process is stopped.
+    const db = await openDb(globals().db);
+    const server = serve({ fetch: createApp(db).fetch, port, hostname: host }, () =>
+      console.log(`listening on http://${host}:${port} (database: ${describeDb(globals().db)})`),
+    );
+    server.on("error", (e) => {
+      console.error(`error: ${e.message}`);
+      process.exit(1);
+    });
+    // Finish the requests in progress, then stop.
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.once(signal, () => server.close(() => process.exit(0)));
+    }
+  });
 
 try {
   await program.parseAsync();

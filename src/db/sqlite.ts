@@ -3,7 +3,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { isoSeconds, type Observation, type Station } from "../nws.ts";
-import { INSERT_COLUMNS, MEASUREMENTS, MEASUREMENT_COLUMNS, type Db, type ObservationRow } from "./types.ts";
+import { INSERT_COLUMNS, MEASUREMENTS, MEASUREMENT_COLUMNS, type Db, type ObservationRow, type TimeRange } from "./types.ts";
 
 /**
  * Each entry upgrades the schema by one version. Append new ones; never edit old ones.
@@ -131,13 +131,15 @@ export class SqliteDb implements Db {
     });
   }
 
-  async observations(stationId: string) {
+  async observations(stationId: string, range?: TimeRange) {
     const rows = this.#db
       .prepare(
         `SELECT observed_at, description, ${MEASUREMENT_COLUMNS.join(", ")}
-         FROM observations WHERE station_id = ? ORDER BY observed_at`,
+         FROM observations
+         WHERE station_id = ? ${range ? "AND observed_at >= ? AND observed_at < ?" : ""}
+         ORDER BY observed_at`,
       )
-      .all(stationId) as (Omit<ObservationRow, "observed_at"> & { observed_at: string })[];
+      .all(stationId, ...(range ? [isoSeconds(range.from), isoSeconds(range.to)] : [])) as (Omit<ObservationRow, "observed_at"> & { observed_at: string })[];
     return rows.map((r) => ({ ...r, observed_at: new Date(r.observed_at) }) as ObservationRow);
   }
 

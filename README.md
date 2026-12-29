@@ -44,6 +44,27 @@ This writes one self-contained HTML file (no internet needed) with:
 
 Rerun it after a `fetch` to refresh the file.
 
+## API
+
+`pnpm dev` runs the web server on <http://localhost:3000>, restarting when the code changes.
+It isn't deployed yet.
+
+| Route | Returns |
+|---|---|
+| `GET /api/weather/stations` | tracked stations, and the dates each has data for |
+| `GET /api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-29` | one station's observations |
+| `GET /healthz` | whether the server can reach its database |
+
+`from` is included and `to` isn't. They can be dates or times, and default to the last
+7 days; a request can cover up to 366 days. Field names and units match the database.
+
+Observations come as one array per column. Position *i* in every column is the same
+observation, a missing reading is `null`, and every column has `count` entries:
+
+```json
+{ "count": 2, "columns": { "observed_at": ["…", "…"], "temperature_c": [8, null] } }
+```
+
 ## Environments
 
 The code is the same everywhere; only the settings differ. `DATABASE_URL` picks the
@@ -117,4 +138,5 @@ pnpm test
 - `src/nws.ts`: API client; responses are validated with zod.
 - `src/db/`: storage, with one file per database behind a shared interface.
 - `src/export.ts`, `src/export-template.html`: the HTML page.
+- `src/server.ts`, `src/api/`: the web server, with one file per data source in `api/`.
 - `src/main.ts`: the CLI.

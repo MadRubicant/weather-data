@@ -3,11 +3,12 @@ import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { describeDb, openDb, type Db } from "./db/index.ts";
-import { PostgresDb } from "./db/postgres.ts";
+import { MEASUREMENTS, MEASUREMENT_COLUMNS, describeDb, openDb, type Db } from "./db/index.ts";
+import { PostgresDb, type PgPool } from "./db/postgres.ts";
 import { SqliteDb } from "./db/sqlite.ts";
 import { renderHtml } from "./export.ts";
 import { NwsClient, type Observation, type Station } from "./nws.ts";
+import { createApp } from "./server.ts";
 
 /** A client pointed at a fake local NWS server. */
 async function fakeNws(t: TestContext, handler: RequestListener) {
@@ -62,17 +63,15 @@ test("rejects a response with the wrong shape", async (t) => {
 // ---- Storage: every test here runs against both databases ----------------------
 
 /** PGlite is real Postgres compiled to WebAssembly, so tests need no database server. */
-function pgliteClient(lite = new PGlite()) {
-  return {
-    query: async (sql: string, params?: unknown[]) =>
-      params ? lite.query(sql, params) : ((await lite.exec(sql)).at(-1) ?? { rows: [] }),
-    end: async () => {},
-  };
+function pglitePool(lite = new PGlite()): PgPool {
+  const query = async (sql: string, params?: unknown[]) =>
+    params ? lite.query(sql, params) : ((await lite.exec(sql)).at(-1) ?? { rows: [] });
+  return { query, connect: async () => ({ query, release() {} }), end: async () => {} };
 }
 
 const backends: Record<string, () => Promise<Db>> = {
   sqlite: async () => new SqliteDb(":memory:"),
-  postgres: () => PostgresDb.fromClient(pgliteClient()),
+  postgres: () => PostgresDb.fromPool(pglitePool()),
 };
 
 function observation(timestamp: string, fields: Partial<Observation> = {}): Observation {
@@ -145,10 +144,150 @@ for (const [name, open] of Object.entries(backends)) {
   });
 }
 
+// ---- API: also against both databases -----------------------------------------
+
+type ObservationsResponse = {
+  count: number;
+  from: string;
+  to: string;
+  columns: Record<string, (string | number | null)[]>;
+};
+
+/** Requests a path that should succeed, and returns its JSON. */
+async function getJson<T>(db: Db, path: string): Promise<T> {
+  const res = await createApp(db).request(path);
+  assert.equal(res.status, 200, await res.clone().text());
+  return (await res.json()) as T;
+}
+
+for (const [name, open] of Object.entries(backends)) {
+  // The API sends each column separately, so one dropped entry would silently pair every
+  // later value with the wrong time. Here every value is unique to its row and column, with
+  // gaps scattered around, so any dropped, shifted or swapped value makes a mismatch.
+  test(`${name}: API columns line up, row by row, with what was stored`, async () => {
+    const ROWS = 200;
+    const start = Date.parse("2026-12-01T00:00:00Z");
+    const expected = Array.from({ length: ROWS }, (_, r) => {
+      const row: Record<string, string | number | null> = {
+        observed_at: new Date(start + r * 300_000).toISOString().replace(".000Z", "Z"),
+        description: r % 5 === 2 ? null : `row ${r}`,
+      };
+      MEASUREMENT_COLUMNS.forEach((column, c) => {
+        // Each column has its own pattern of gaps. The first is never null, the last always is.
+        const isGap = c === MEASUREMENT_COLUMNS.length - 1 || (c > 0 && (r * 7 + c * 3) % (c + 2) === 0);
+        row[column] = isGap ? null : r * 100 + c + 0.5;
+      });
+      return row;
+    });
+
+    const db = await open();
+    await db.upsertStation(KSEA);
+    await db.upsertStation({ ...KSEA, id: "KBFI" });
+    const stored = expected.map((row) =>
+      observation(row.observed_at as string, {
+        textDescription: row.description as string | null,
+        ...Object.fromEntries(MEASUREMENT_COLUMNS.map((c) => [MEASUREMENTS[c], row[c]])),
+      }),
+    );
+    // Stored newest first, as NWS sends them, with another station's readings at the same times.
+    await db.upsertObservations("KSEA", stored.toReversed());
+    await db.upsertObservations("KBFI", stored.map((o) => ({ ...o, temperature: -1 })));
+
+    const { count, columns } = await getJson<ObservationsResponse>(
+      db,
+      "/api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-02",
+    );
+
+    assert.equal(count, ROWS);
+    assert.deepEqual(Object.keys(columns), ["observed_at", "description", ...MEASUREMENT_COLUMNS]);
+    for (const [column, values] of Object.entries(columns)) {
+      assert.equal(values.length, count, `${column} has the wrong number of entries`);
+    }
+    const rebuilt = expected.map((_, r) =>
+      Object.fromEntries(Object.entries(columns).map(([column, values]) => [column, values[r]])),
+    );
+    assert.deepEqual(rebuilt, expected);
+  });
+
+  test(`${name}: API ranges include from, exclude to, and default to the last 7 days`, async () => {
+    const db = await open();
+    await db.upsertStation(KSEA);
+    const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    await db.upsertObservations("KSEA", [
+      ...["2025-06-01T00:00:00Z", "2025-06-01T12:00:00Z", "2025-06-02T00:00:00Z"].map((t) => observation(t)),
+      observation(ago(8)),
+      observation(ago(6)),
+    ]);
+    const times = async (query: string) =>
+      (await getJson<ObservationsResponse>(db, `/api/weather/observations?${query}`)).columns.observed_at;
+
+    assert.deepEqual(await times("station=ksea&from=2025-06-01&to=2025-06-02"), [
+      "2025-06-01T00:00:00Z",
+      "2025-06-01T12:00:00Z",
+    ]);
+    assert.deepEqual(await times("station=KSEA&from=2025-06-01T14:00:00%2B02:00&to=2025-06-01T12:00:01Z"), [
+      "2025-06-01T12:00:00Z",
+    ]);
+    assert.equal((await times("station=KSEA"))!.length, 1);
+    assert.deepEqual(await times("station=KSEA&from=2024-01-01&to=2024-02-01"), []);
+  });
+
+  test(`${name}: API lists stations with their date ranges`, async () => {
+    const db = await open();
+    await db.upsertStation(KSEA);
+    await db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z"), observation("2026-12-02T00:00:00Z")]);
+    assert.deepEqual(await getJson(db, "/api/weather/stations"), {
+      stations: [
+        {
+          station: "KSEA",
+          name: "Sea-Tac",
+          latitude: 47.4,
+          longitude: -122.3,
+          elevation_m: 130,
+          time_zone: null,
+          observation_count: 2,
+          first_observed_at: "2026-12-01T00:00:00Z",
+          last_observed_at: "2026-12-02T00:00:00Z",
+        },
+      ],
+    });
+  });
+}
+
+test("API explains bad requests", async () => {
+  const db = new SqliteDb(":memory:");
+  await db.upsertStation(KSEA);
+  const cases: [query: string, status: number, error: RegExp][] = [
+    ["", 400, /^station: required/],
+    ["station=KSEA&from=yesterday", 400, /^from: expected a UTC date/],
+    ["station=KSEA&from=2026-02-30", 400, /^from: expected a UTC date/],
+    ["station=KSEA&from=2026-12-02&to=2026-12-01", 400, /^from: must be before/],
+    ["station=KSEA&from=2024-01-01&to=2025-01-02", 400, /at most 366 days/],
+    ["station=KSEA&from=2024-01-01&to=2025-01-01", 200, /^undefined$/], // exactly the limit
+    ["station=NOPE", 404, /NOPE isn't tracked/],
+  ];
+  for (const [query, status, error] of cases) {
+    const res = await createApp(db).request(`/api/weather/observations?${query}`);
+    assert.equal(res.status, status, query);
+    assert.match(String(((await res.json()) as { error?: string }).error), error);
+  }
+  assert.equal((await createApp(db).request("/nope")).status, 404);
+});
+
+test("a database failure is a 500 that doesn't leak details", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const db = new SqliteDb(":memory:");
+  assert.equal((await createApp(db).request("/healthz")).status, 200);
+  await db.close();
+  const res = await createApp(db).request("/healthz");
+  assert.equal(res.status, 500);
+  assert.deepEqual(await res.json(), { error: "internal server error" });
+});
+
 test("postgres: reopening keeps the data and doesn't re-run migrations", async () => {
   const lite = new PGlite();
-  await (await PostgresDb.fromClient(pgliteClient(lite))).upsertStation(KSEA);
-  const db = await PostgresDb.fromClient(pgliteClient(lite));
+  await (await PostgresDb.fromPool(pglitePool(lite))).upsertStation(KSEA);
+  const db = await PostgresDb.fromPool(pglitePool(lite));
   assert.equal((await db.stations()).length, 1);
 });
 

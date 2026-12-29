@@ -34,6 +34,8 @@ export type ObservationRow = { observed_at: Date; description: string | null } &
   number | null
 >;
 
+export type TimeRange = { from: Date; to: Date };
+
 export type StationSummary = {
   id: string;
   name: string;
@@ -49,8 +51,8 @@ export interface Db {
   latestObservation(stationId: string): Promise<Date | null>;
   /** Inserts observations, replacing any we already have (NWS sometimes revises recent ones). */
   upsertObservations(stationId: string, observations: Observation[]): Promise<void>;
-  /** A station's observations, oldest first, without raw_json. */
-  observations(stationId: string): Promise<ObservationRow[]>;
+  /** A station's observations, oldest first, without raw_json; optionally only from <= time < to. */
+  observations(stationId: string, range?: TimeRange): Promise<ObservationRow[]>;
   summary(): Promise<StationSummary[]>;
   close(): Promise<void>;
 }

@@ -9,6 +9,7 @@ import {
   type Db,
   type ObservationRow,
   type StationSummary,
+  type TimeRange,
 } from "./types.ts";
 
 /**
@@ -56,87 +57,96 @@ const MIGRATIONS = [
 // Any fixed number works; it only has to be the same in every process that migrates.
 const MIGRATION_LOCK = 7_283_001;
 
-/** The part of pg's client we use, so tests can substitute an in-process Postgres. */
-export interface PgClient {
+/** The parts of pg's pool we use, so tests can substitute an in-process Postgres. */
+interface Queryable {
   query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
+}
+export interface PgPool extends Queryable {
+  connect(): Promise<Queryable & { release(discard?: boolean): void }>;
   end(): Promise<void>;
 }
 
 export class PostgresDb implements Db {
-  readonly #client: PgClient;
+  readonly #pool: PgPool;
 
-  private constructor(client: PgClient) {
-    this.#client = client;
+  private constructor(pool: PgPool) {
+    this.#pool = pool;
   }
 
   static async connect(url: string): Promise<PostgresDb> {
-    const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+    const pool = new pg.Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 10_000 });
+    // Without a listener, losing an idle connection (say, Postgres restarts) would crash us.
+    // The pool replaces it on the next query.
+    pool.on("error", (e) => console.error("lost a Postgres connection:", e.message));
     try {
-      await client.connect();
+      (await pool.connect()).release();
     } catch (e) {
+      await pool.end();
       throw new Error("could not connect to Postgres", { cause: e });
     }
-    return PostgresDb.fromClient(client);
+    return PostgresDb.fromPool(pool);
   }
 
-  /** Takes ownership of a connected client, and migrates the schema. */
-  static async fromClient(client: PgClient): Promise<PostgresDb> {
-    const db = new PostgresDb(client);
+  /** Takes ownership of the pool, and migrates the schema. */
+  static async fromPool(pool: PgPool): Promise<PostgresDb> {
+    const db = new PostgresDb(pool);
     try {
       await db.#migrate();
     } catch (e) {
-      await client.end();
+      await pool.end();
       throw e;
     }
     return db;
   }
 
   close() {
-    return this.#client.end();
+    return this.#pool.end();
   }
 
   async #rows<T>(sql: string, params: unknown[] = []): Promise<T[]> {
-    return (await this.#client.query(sql, params)).rows as T[];
+    return (await this.#pool.query(sql, params)).rows as T[];
   }
 
-  async #transaction(fn: () => Promise<void>) {
-    await this.#client.query("BEGIN");
+  /** Runs `fn` in a transaction. It must make its queries on the client it's given. */
+  async #transaction(fn: (client: Queryable) => Promise<void>) {
+    const client = await this.#pool.connect();
+    let broken = false;
     try {
-      await fn();
-      await this.#client.query("COMMIT");
+      await client.query("BEGIN");
+      await fn(client);
+      await client.query("COMMIT");
     } catch (e) {
-      // If the connection itself died, the rollback fails too; the first error is the useful one.
-      await this.#client.query("ROLLBACK").catch(() => {});
+      // If the rollback fails too, the connection is unusable. The first error is the useful one.
+      await client.query("ROLLBACK").catch(() => (broken = true));
       throw e;
+    } finally {
+      client.release(broken);
     }
   }
 
-  async #migrate() {
-    await this.#transaction(async () => {
+  #migrate() {
+    return this.#transaction(async (client) => {
       // Held until the transaction ends, so two processes can't migrate at once.
-      await this.#client.query(`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK})`);
-      const [found] = await this.#rows<{ exists: boolean }>(
-        "SELECT to_regclass('schema_migrations') IS NOT NULL AS exists",
-      );
-      if (!found!.exists) {
-        await this.#client.query(
+      await client.query(`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK})`);
+      const found = await client.query("SELECT to_regclass('schema_migrations') IS NOT NULL AS exists");
+      if (!(found.rows[0] as { exists: boolean }).exists) {
+        await client.query(
           `CREATE TABLE schema_migrations (
              version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`,
         );
       }
-      const [current] = await this.#rows<{ version: number }>(
-        "SELECT coalesce(max(version), 0) AS version FROM schema_migrations",
-      );
+      const current = await client.query("SELECT coalesce(max(version), 0) AS version FROM schema_migrations");
+      const { version } = current.rows[0] as { version: number };
       for (const [i, sql] of MIGRATIONS.entries()) {
-        if (i < current!.version) continue;
-        await this.#client.query(sql);
-        await this.#client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
+        if (i < version) continue;
+        await client.query(sql);
+        await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
       }
     });
   }
 
   async upsertStation(s: Station) {
-    await this.#client.query(
+    await this.#pool.query(
       `INSERT INTO stations (station_id, name, latitude, longitude, elevation_m, time_zone)
        VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (station_id) DO UPDATE SET
@@ -168,9 +178,9 @@ export class PostgresDb implements Db {
        VALUES (${INSERT_COLUMNS.map((_, i) => `$${i + 1}`).join(", ")})
        ON CONFLICT (station_id, observed_at) DO UPDATE SET
          ${updates.join(", ")}, fetched_at = now()`;
-    await this.#transaction(async () => {
+    await this.#transaction(async (client) => {
       for (const o of observations) {
-        await this.#client.query(sql, [
+        await client.query(sql, [
           stationId,
           o.timestamp,
           o.textDescription || null,
@@ -181,11 +191,13 @@ export class PostgresDb implements Db {
     });
   }
 
-  observations(stationId: string) {
+  observations(stationId: string, range?: TimeRange) {
     return this.#rows<ObservationRow>(
       `SELECT observed_at, description, ${MEASUREMENT_COLUMNS.join(", ")}
-       FROM observations WHERE station_id = $1 ORDER BY observed_at`,
-      [stationId],
+       FROM observations
+       WHERE station_id = $1 ${range ? "AND observed_at >= $2 AND observed_at < $3" : ""}
+       ORDER BY observed_at`,
+      range ? [stationId, range.from, range.to] : [stationId],
     );
   }
 
