@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weather observations</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11,11,11,0.10);
+  --hover-wash: rgba(11,11,11,0.05);
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --series-5: #ee7fac; --series-6: #008a17; --series-7: #6a4ce2; --series-8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface-1: #191919;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255,255,255,0.10);
+    --hover-wash: rgba(255,255,255,0.06);
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+    --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-8: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body.viz-root {
+  background: var(--page); color: var(--text-primary);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1200px; margin: 0 auto; padding: 24px 20px 48px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+h2 { font-size: 15px; font-weight: 600; margin: 32px 0 8px; }
+.sub { color: var(--text-secondary); margin: 0 0 20px; }
+
+.filters {
+  display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center;
+  position: sticky; top: 0; z-index: 5; background: var(--page);
+  padding: 10px 0; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+}
+.group { display: flex; align-items: center; gap: 6px; }
+.group > .label { color: var(--text-secondary); font-size: 12px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface-1); }
+.seg button {
+  font: inherit; font-size: 13px; color: var(--text-primary); background: none; border: 0;
+  padding: 4px 10px; cursor: pointer;
+}
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button:hover { background: var(--hover-wash); }
+.seg button[aria-pressed="true"] { font-weight: 600; background: var(--hover-wash); }
+.station-toggle {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 3px 9px; background: var(--surface-1); cursor: pointer;
+}
+.station-toggle input { margin: 0; }
+.key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; }
+
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 12px; }
+.card {
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 12px 12px 4px;
+  position: relative;
+}
+.card h3 { font-size: 13px; font-weight: 600; margin: 0 0 2px 4px; }
+.card h3 .unit { font-weight: 400; color: var(--text-secondary); }
+.card svg { display: block; width: 100%; overflow: visible; }
+.card svg:focus { outline: 2px solid var(--series-1); outline-offset: 2px; border-radius: 4px; }
+.axis text, .endlabel { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.gridline { stroke: var(--grid); stroke-width: 1; }
+.baseline { stroke: var(--axis); stroke-width: 1; }
+.series-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.crosshair { stroke: var(--text-secondary); stroke-width: 1; }
+.empty-note { color: var(--text-secondary); font-size: 12px; margin: 8px 0 0; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-secondary); margin: 0 0 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+
+#tooltip {
+  position: fixed; pointer-events: none; z-index: 10; display: none;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); padding: 8px 10px; font-size: 12px; min-width: 140px;
+}
+#tooltip .when { color: var(--text-secondary); margin-bottom: 4px; }
+#tooltip .row { display: flex; align-items: center; gap: 8px; }
+#tooltip .row strong { font-weight: 600; font-variant-numeric: tabular-nums; }
+#tooltip .row .who { color: var(--text-secondary); }
+#tooltip .desc { color: var(--text-secondary); margin-top: 4px; }
+
+.table-bar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 8px; color: var(--text-secondary); font-size: 12px; }
+.table-bar button {
+  font: inherit; color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 3px 10px; cursor: pointer;
+}
+.table-bar button:hover:not(:disabled) { background: var(--hover-wash); }
+.table-bar button:disabled { opacity: .45; cursor: default; }
+.table-wrap { overflow-x: auto; background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { padding: 6px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:last-child, td:last-child { text-align: left; }
+th { position: sticky; top: 0; background: var(--surface-1); font-weight: 600; cursor: pointer; user-select: none; }
+th .unit { font-weight: 400; color: var(--text-secondary); }
+th[aria-sort="ascending"]::after { content: " ▲"; font-size: 9px; }
+th[aria-sort="descending"]::after { content: " ▼"; font-size: 9px; }
+td { font-variant-numeric: tabular-nums; }
+td.null { color: var(--text-secondary); }
+tbody tr:hover { background: var(--hover-wash); }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <h1>Weather observations</h1>
+  <p class="sub" id="summary"></p>
+
+  <div class="filters" role="toolbar" aria-label="Filters">
+    <div class="group"><span class="label">Range</span><div class="seg" id="range"></div></div>
+    <div class="group" id="stations"><span class="label">Stations</span></div>
+    <div class="group"><span class="label">Units</span><div class="seg" id="units"></div></div>
+    <div class="group"><span class="label">Time</span><div class="seg" id="tz"></div></div>
+  </div>
+
+  <div class="legend" id="legend"></div>
+  <div class="charts" id="charts"></div>
+  <p class="empty-note" id="empty-note"></p>
+
+  <h2>Observations</h2>
+  <div class="table-bar">
+    <span id="table-count"></span>
+    <button id="prev">Previous</button><button id="next">Next</button>
+    <button id="csv">Download CSV</button>
+  </div>
+  <div class="table-wrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+</main>
+<div id="tooltip" role="status" aria-live="polite"></div>
+
+<script type="application/json" id="data">/*__DATA__*/null</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const HOUR = 3600;
+
+// ---- Measurements: label, units, and conversion per unit system ----------
+const id = v => v;
+const UNITS = {
+  temp:   { metric: ["°C", id, 1],                 us: ["°F", v => v * 9 / 5 + 32, 1] },
+  pct:    { metric: ["%", id, 0],                  us: ["%", id, 0] },
+  speed:  { metric: ["km/h", id, 0],               us: ["mph", v => v * 0.621371, 0] },
+  press:  { metric: ["hPa", v => v / 100, 1],      us: ["inHg", v => v / 3386.389, 2] },
+  dist:   { metric: ["km", v => v / 1000, 1],      us: ["mi", v => v / 1609.344, 1] },
+  precip: { metric: ["mm", id, 1],                 us: ["in", v => v / 25.4, 2] },
+  deg:    { metric: ["°", id, 0],                  us: ["°", id, 0] },
+};
+// chart: draw it as a chart (wind direction is circular, so table only). zero: y axis starts at 0.
+const METRICS = [
+  { key: "temperature_c",         label: "Temperature",        u: "temp",   chart: true },
+  { key: "dewpoint_c",            label: "Dew point",          u: "temp",   chart: true },
+  { key: "relative_humidity",     label: "Relative humidity",  u: "pct",    chart: true, zero: true },
+  { key: "wind_speed_kmh",        label: "Wind speed",         u: "speed",  chart: true, zero: true },
+  { key: "wind_gust_kmh",         label: "Wind gust",          u: "speed",  chart: true, zero: true },
+  { key: "pressure_pa",           label: "Pressure",           u: "press",  chart: true },
+  { key: "sea_level_pressure_pa", label: "Sea-level pressure", u: "press",  chart: true },
+  { key: "visibility_m",          label: "Visibility",         u: "dist",   chart: true, zero: true },
+  { key: "precip_1h_mm",          label: "Precipitation, last hour",    u: "precip", chart: true, zero: true, bars: true },
+  { key: "precip_3h_mm",          label: "Precipitation, last 3 hours", u: "precip", chart: true, zero: true, bars: true },
+  { key: "precip_6h_mm",          label: "Precipitation, last 6 hours", u: "precip", chart: true, zero: true, bars: true },
+  { key: "wind_chill_c",          label: "Wind chill",         u: "temp",   chart: true },
+  { key: "heat_index_c",          label: "Heat index",         u: "temp",   chart: true },
+  { key: "wind_direction_deg",    label: "Wind direction",     u: "deg",    chart: false },
+];
+
+// ---- State ------------------------------------------------------------------
+const stations = DATA.stations;
+// Color follows the station (its fixed slot), never its position in the current filter.
+const slotOf = Object.fromEntries(stations.map((s, i) => [s.id, i]));
+const colorOf = sid => slotOf[sid] < 8 ? `var(--series-${slotOf[sid] + 1})` : "var(--text-secondary)";
+const allTimes = stations.flatMap(s => DATA.series[s.id].t);
+const tMax = allTimes.length ? Math.max(...allTimes) : 0;
+const tMin = allTimes.length ? Math.min(...allTimes) : 0;
+
+const state = {
+  range: "all",
+  units: "metric",
+  utc: false,
+  selected: new Set(stations.slice(0, 8).map(s => s.id)),
+  hoverT: null,
+  sortKey: "t", sortDir: -1, page: 0,
+};
+const RANGES = [["1d", "Last 24 h", 24], ["3d", "Last 3 days", 72], ["7d", "Last 7 days", 168], ["30d", "Last 30 days", 720], ["all", "All", null]];
+
+// ---- Formatting ---------------------------------------------------------------
+const fmtCache = {};
+function dtf(opts) {
+  const key = JSON.stringify(opts) + state.utc;
+  return fmtCache[key] ??= new Intl.DateTimeFormat(undefined, { ...opts, timeZone: state.utc ? "UTC" : undefined });
+}
+const fmtFull = t => dtf({ year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" }).format(t * 1000);
+const fmtDay = t => dtf({ month: "short", day: "numeric" }).format(t * 1000);
+const fmtHour = t => dtf({ hour: "2-digit", minute: "2-digit" }).format(t * 1000);
+const fmtIso = t => {
+  if (state.utc) return new Date(t * 1000).toISOString().replace(".000Z", "Z");
+  const d = new Date(t * 1000), p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+function conv(m, v) {
+  if (v == null) return null;
+  return UNITS[m.u][state.units][1](v);
+}
+function fmtVal(m, v) {
+  const c = conv(m, v);
+  if (c == null) return "–";
+  const dp = UNITS[m.u][state.units][2];
+  return c.toLocaleString(undefined, { minimumFractionDigits: dp, maximumFractionDigits: dp });
+}
+const unitOf = m => UNITS[m.u][state.units][0];
+
+// ---- Filtering ----------------------------------------------------------------
+function windowStart() {
+  const r = RANGES.find(r => r[0] === state.range);
+  return r[2] == null ? tMin : tMax - r[2] * HOUR;
+}
+function visibleSeries() {
+  const t0 = windowStart();
+  return stations.filter(s => state.selected.has(s.id)).map(s => {
+    const col = DATA.series[s.id];
+    let i0 = lowerBound(col.t, t0);
+    return { id: s.id, name: s.name, col, i0, i1: col.t.length };
+  });
+}
+function lowerBound(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < x) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+// Index of the observation nearest t within [i0, i1), or -1 if none within maxGap.
+function nearest(col, i0, i1, t, maxGap = 2 * HOUR) {
+  if (i1 <= i0) return -1;
+  let i = Math.min(Math.max(lowerBound(col.t, t), i0), i1 - 1);
+  if (i > i0 && Math.abs(col.t[i - 1] - t) < Math.abs(col.t[i] - t)) i--;
+  return Math.abs(col.t[i] - t) <= maxGap ? i : -1;
+}
+
+// ---- Scales and ticks -----------------------------------------------------------
+function niceTicks(lo, hi, count) {
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const raw = (hi - lo) / count, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(f => f * mag).find(s => s >= raw);
+  const start = Math.floor(lo / step) * step, end = Math.ceil(hi / step) * step;
+  const ticks = [];
+  for (let v = start; v <= end + step / 2; v += step) ticks.push(+v.toFixed(10));
+  return { ticks, lo: start, hi: end, step };
+}
+function timeTicks(t0, t1, maxTicks) {
+  const steps = [1, 2, 3, 6, 12, 24, 48, 168].map(h => h * HOUR);
+  const step = steps.find(s => (t1 - t0) / s <= maxTicks) ?? steps.at(-1);
+  const d = new Date(t0 * 1000);
+  const get = k => state.utc ? d[`getUTC${k}`]() : d[`get${k}`]();
+  const set = (k, v) => state.utc ? d[`setUTC${k}`](v) : d[`set${k}`](v);
+  set("Minutes", 0); set("Seconds", 0); set("Milliseconds", 0);
+  if (step >= 24 * HOUR) set("Hours", 0); else set("Hours", Math.floor(get("Hours") / (step / HOUR)) * (step / HOUR));
+  const ticks = [];
+  for (let guard = 0; guard < 500; guard++) {
+    const t = d.getTime() / 1000;
+    if (t > t1) break;
+    if (t >= t0) ticks.push({ t, midnight: get("Hours") === 0 });
+    if (step >= 24 * HOUR) set("Date", get("Date") + step / (24 * HOUR));
+    else set("Hours", get("Hours") + step / HOUR);
+  }
+  return { ticks, daily: step >= 24 * HOUR };
+}
+
+// ---- Charts -------------------------------------------------------------------------
+const SVG = "http://www.w3.org/2000/svg";
+function el(name, attrs = {}, parent) {
+  const e = document.createElementNS(SVG, name);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+const charts = []; // { m, svg, x, y, series, hoverLayer, width, ... }
+
+function renderCharts() {
+  const host = document.getElementById("charts");
+  host.replaceChildren();
+  charts.length = 0;
+  const series = visibleSeries();
+  const t0 = windowStart(), t1 = tMax;
+  const empty = [];
+
+  for (const m of METRICS.filter(m => m.chart)) {
+    let lo = Infinity, hi = -Infinity, n = 0;
+    for (const s of series) for (let i = s.i0; i < s.i1; i++) {
+      const v = conv(m, s.col[m.key][i]);
+      if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); n++; }
+    }
+    if (!n) { empty.push(m.label); continue; }
+    if (m.zero) lo = Math.min(0, lo);
+
+    const card = document.createElement("div");
+    card.className = "card";
+    const h3 = document.createElement("h3");
+    h3.append(m.label + " ");
+    const unit = document.createElement("span"); unit.className = "unit"; unit.textContent = unitOf(m);
+    h3.append(unit);
+    card.append(h3);
+    host.append(card);
+
+    const W = Math.max(300, card.clientWidth - 24), H = 190;
+    const endLabels = series.length >= 2 && series.length <= 4;
+    const M = { l: 44, r: endLabels ? 52 : 12, t: 10, b: 24 };
+    const pw = W - M.l - M.r, ph = H - M.t - M.b;
+    const ny = niceTicks(lo, hi, 4);
+    const x = t => M.l + (t1 === t0 ? pw / 2 : (t - t0) / (t1 - t0) * pw);
+    const y = v => M.t + ph - (v - ny.lo) / (ny.hi - ny.lo) * ph;
+
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, height: H, tabindex: 0, role: "img",
+      "aria-label": `${m.label} chart, ${n} readings. Use left and right arrow keys to step through times.` });
+    card.append(svg);
+
+    // Grid and y axis
+    const axis = el("g", { class: "axis" }, svg);
+    for (const v of ny.ticks) {
+      el("line", { class: v === ny.lo ? "baseline" : "gridline", x1: M.l, x2: M.l + pw, y1: y(v), y2: y(v) }, axis);
+      const label = el("text", { x: M.l - 6, y: y(v) + 4, "text-anchor": "end" }, axis);
+      label.textContent = v.toLocaleString(undefined, { maximumFractionDigits: 3 });
+    }
+    // X axis
+    const tt = timeTicks(t0, t1, Math.max(2, Math.floor(pw / 80)));
+    for (const tk of tt.ticks) {
+      const label = el("text", { x: x(tk.t), y: H - 6, "text-anchor": "middle" }, axis);
+      label.textContent = tt.daily || tk.midnight ? fmtDay(tk.t) : fmtHour(tk.t);
+      el("line", { class: "baseline", x1: x(tk.t), x2: x(tk.t), y1: M.t + ph, y2: M.t + ph + 4 }, axis);
+    }
+
+    // Data
+    const marks = el("g", {}, svg);
+    const ends = [];
+    for (const s of series) {
+      const vals = s.col[m.key], ts = s.col.t;
+      if (m.bars) {
+        const g = el("g", { fill: colorOf(s.id) }, marks);
+        for (let i = s.i0; i < s.i1; i++) {
+          const v = conv(m, vals[i]);
+          if (v == null || v <= 0) continue;
+          const bw = 2;
+          const top = y(v), base = y(Math.max(0, ny.lo));
+          el("rect", { x: x(ts[i]) - bw / 2, y: top, width: bw, height: Math.max(1, base - top) }, g);
+        }
+      } else {
+        // Many fields (sea-level pressure, gusts) are only reported every hour or so, with
+        // empty readings in between. Skip the empties and connect readings up to 90 minutes
+        // apart; a longer gap breaks the line. Readings with no neighbor are drawn as dots.
+        let d = "", run = 0, last = null;
+        const lone = [];
+        const flush = () => { if (run === 1) lone.push(last); run = 0; };
+        for (let i = s.i0; i < s.i1; i++) {
+          const v = conv(m, vals[i]);
+          if (v == null) continue;
+          const gap = run > 0 && ts[i] - last.t > 1.5 * HOUR;
+          if (gap) flush();
+          d += `${run === 0 ? "M" : "L"}${x(ts[i]).toFixed(1)},${y(v).toFixed(1)}`;
+          run++; last = { t: ts[i], v };
+        }
+        flush();
+        if (d) el("path", { class: "series-line", d, stroke: colorOf(s.id) }, marks);
+        for (const p of lone) el("circle", { cx: x(p.t), cy: y(p.v), r: 3, fill: colorOf(s.id) }, marks);
+      }
+      // Last value, for the end label
+      for (let i = s.i1 - 1; i >= s.i0; i--) {
+        if (vals[i] != null) { ends.push({ s, y: y(conv(m, vals[i])) }); break; }
+      }
+    }
+    if (endLabels && !m.bars) placeEndLabels(svg, ends, M.l + pw + 6, M.t, M.t + ph);
+
+    const hoverLayer = el("g", {}, svg);
+    const chart = { m, svg, x, y, t0, t1, series, hoverLayer, M, pw, ph };
+    charts.push(chart);
+    attachHover(chart);
+  }
+  document.getElementById("empty-note").textContent =
+    empty.length ? `No readings in this range for: ${empty.join(", ")}.` : "";
+  drawHover();
+}
+
+// End labels name each station at its line's end. If they would collide, use the legend instead.
+function placeEndLabels(svg, ends, x0, top, bottom) {
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 12) return;
+  for (const e of ends) {
+    const t = el("text", { class: "endlabel", x: x0, y: Math.min(bottom, Math.max(top + 8, e.y + 4)) }, svg);
+    t.textContent = e.s.id;
+  }
+}
+
+// ---- Hover: one crosshair across every chart, tooltip on the hovered one --------------
+const tooltip = document.getElementById("tooltip");
+let activeChart = null, pointer = null;
+
+function attachHover(chart) {
+  const { svg, M, pw } = chart;
+  const toT = evt => {
+    const r = svg.getBoundingClientRect();
+    const px = (evt.clientX - r.left) * (svg.viewBox.baseVal.width / r.width);
+    const f = Math.min(1, Math.max(0, (px - M.l) / pw));
+    return chart.t0 + f * (chart.t1 - chart.t0);
+  };
+  svg.addEventListener("pointermove", evt => {
+    activeChart = chart; pointer = { x: evt.clientX, y: evt.clientY };
+    state.hoverT = snapT(chart, toT(evt));
+    drawHover();
+  });
+  svg.addEventListener("pointerleave", () => { activeChart = null; state.hoverT = null; drawHover(); });
+  svg.addEventListener("focus", () => {
+    activeChart = chart; pointer = null;
+    if (state.hoverT == null) state.hoverT = chart.t1;
+    drawHover();
+  });
+  svg.addEventListener("blur", () => { activeChart = null; state.hoverT = null; drawHover(); });
+  svg.addEventListener("keydown", evt => {
+    if (evt.key !== "ArrowLeft" && evt.key !== "ArrowRight") return;
+    evt.preventDefault();
+    const times = [...new Set(chart.series.flatMap(s => s.col.t.slice(s.i0, s.i1)))].sort((a, b) => a - b);
+    if (!times.length) return;
+    let i = lowerBound(times, state.hoverT ?? chart.t1);
+    i = evt.key === "ArrowLeft" ? Math.max(0, i - 1) : Math.min(times.length - 1, i + (times[i] === state.hoverT ? 1 : 0));
+    state.hoverT = times[i];
+    drawHover();
+  });
+}
+// Snap to the nearest actual observation time across the visible stations.
+function snapT(chart, t) {
+  let best = t, bd = Infinity;
+  for (const s of chart.series) {
+    const i = nearest(s.col, s.i0, s.i1, t, Infinity);
+    if (i >= 0 && Math.abs(s.col.t[i] - t) < bd) { bd = Math.abs(s.col.t[i] - t); best = s.col.t[i]; }
+  }
+  return best;
+}
+
+function drawHover() {
+  for (const c of charts) {
+    c.hoverLayer.replaceChildren();
+    if (state.hoverT == null) continue;
+    const X = c.x(state.hoverT);
+    el("line", { class: "crosshair", x1: X, x2: X, y1: c.M.t, y2: c.M.t + c.ph }, c.hoverLayer);
+    for (const s of c.series) {
+      const i = nearest(s.col, s.i0, s.i1, state.hoverT, 45 * 60);
+      const v = i < 0 ? null : conv(c.m, s.col[c.m.key][i]);
+      if (v == null) continue;
+      el("circle", { cx: c.x(s.col.t[i]), cy: c.y(v), r: 4, fill: colorOf(s.id), stroke: "var(--surface-1)", "stroke-width": 2 }, c.hoverLayer);
+    }
+  }
+  renderTooltip();
+}
+
+function renderTooltip() {
+  const c = activeChart;
+  if (!c || state.hoverT == null) { tooltip.style.display = "none"; return; }
+  tooltip.replaceChildren();
+  const when = document.createElement("div"); when.className = "when"; when.textContent = fmtFull(state.hoverT);
+  tooltip.append(when);
+  let desc = null;
+  for (const s of c.series) {
+    const i = nearest(s.col, s.i0, s.i1, state.hoverT, 45 * 60);
+    const row = document.createElement("div"); row.className = "row";
+    const key = document.createElement("span"); key.className = "key"; key.style.background = colorOf(s.id);
+    const val = document.createElement("strong");
+    val.textContent = i < 0 ? "–" : `${fmtVal(c.m, s.col[c.m.key][i])} ${unitOf(c.m)}`;
+    const who = document.createElement("span"); who.className = "who"; who.textContent = s.id;
+    row.append(key, val, who);
+    tooltip.append(row);
+    if (c.series.length === 1 && i >= 0) desc = s.col.description[i];
+  }
+  if (desc) { const d = document.createElement("div"); d.className = "desc"; d.textContent = desc; tooltip.append(d); }
+  tooltip.style.display = "block";
+  let px, py;
+  if (pointer) { px = pointer.x + 14; py = pointer.y + 14; }
+  else { const r = c.svg.getBoundingClientRect(); px = r.left + c.x(state.hoverT) * r.width / c.svg.viewBox.baseVal.width + 14; py = r.top + 20; }
+  const tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
+  if (px + tw > innerWidth - 8) px -= tw + 28;
+  if (py + th > innerHeight - 8) py -= th + 28;
+  tooltip.style.left = px + "px"; tooltip.style.top = py + "px";
+}
+
+// ---- Table -------------------------------------------------------------------------
+const PAGE = 100;
+const tableCols = [
+  { key: "t", label: "Time" },
+  { key: "station", label: "Station" },
+  ...METRICS.map(m => ({ key: m.key, label: m.label, m })),
+  { key: "description", label: "Conditions" },
+];
+function tableRows() {
+  const rows = [];
+  for (const s of visibleSeries())
+    for (let i = s.i0; i < s.i1; i++) rows.push({ s, i });
+  const { sortKey: k, sortDir: dir } = state;
+  const get = r => k === "t" ? r.s.col.t[r.i] : k === "station" ? r.s.id : r.s.col[k][r.i];
+  rows.sort((a, b) => {
+    const va = get(a), vb = get(b);
+    if (va == null && vb == null) return 0;
+    if (va == null) return 1;        // empty values last, whichever direction
+    if (vb == null) return -1;
+    return (va < vb ? -1 : va > vb ? 1 : 0) * dir;
+  });
+  return rows;
+}
+function cellText(col, r) {
+  if (col.key === "t") return fmtIso(r.s.col.t[r.i]);
+  if (col.key === "station") return r.s.id;
+  if (col.key === "description") return r.s.col.description[r.i] ?? "";
+  return fmtVal(col.m, r.s.col[col.key][r.i]);
+}
+function renderTable() {
+  const thead = document.getElementById("thead"), tbody = document.getElementById("tbody");
+  const tr = document.createElement("tr");
+  for (const col of tableCols) {
+    const th = document.createElement("th");
+    th.append(col.label);
+    if (col.m) { const u = document.createElement("span"); u.className = "unit"; u.textContent = ` ${unitOf(col.m)}`; th.append(u); }
+    if (col.key === "t") { const u = document.createElement("span"); u.className = "unit"; u.textContent = state.utc ? " UTC" : " local"; th.append(u); }
+    th.setAttribute("aria-sort", state.sortKey === col.key ? (state.sortDir > 0 ? "ascending" : "descending") : "none");
+    th.tabIndex = 0;
+    const sort = () => {
+      if (state.sortKey === col.key) state.sortDir *= -1;
+      else { state.sortKey = col.key; state.sortDir = col.key === "station" || col.key === "description" ? 1 : -1; }
+      state.page = 0; renderTable();
+    };
+    th.addEventListener("click", sort);
+    th.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sort(); } });
+    tr.append(th);
+  }
+  thead.replaceChildren(tr);
+
+  const rows = tableRows();
+  const pages = Math.max(1, Math.ceil(rows.length / PAGE));
+  state.page = Math.min(state.page, pages - 1);
+  const frag = document.createDocumentFragment();
+  for (const r of rows.slice(state.page * PAGE, (state.page + 1) * PAGE)) {
+    const row = document.createElement("tr");
+    for (const col of tableCols) {
+      const td = document.createElement("td");
+      const text = cellText(col, r);
+      td.textContent = text;
+      if (text === "–") td.className = "null";
+      row.append(td);
+    }
+    frag.append(row);
+  }
+  tbody.replaceChildren(frag);
+  const from = rows.length ? state.page * PAGE + 1 : 0, to = Math.min(rows.length, (state.page + 1) * PAGE);
+  document.getElementById("table-count").textContent =
+    `${from.toLocaleString()}–${to.toLocaleString()} of ${rows.length.toLocaleString()} rows`;
+  document.getElementById("prev").disabled = state.page === 0;
+  document.getElementById("next").disabled = state.page >= pages - 1;
+}
+document.getElementById("prev").onclick = () => { state.page--; renderTable(); };
+document.getElementById("next").onclick = () => { state.page++; renderTable(); };
+document.getElementById("csv").onclick = () => {
+  const rows = tableRows();
+  const esc = s => /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  const header = tableCols.map(c => c.m ? `${c.label} (${unitOf(c.m)})` : c.key === "t" ? `Time (${state.utc ? "UTC" : "local"})` : c.label);
+  const lines = [header.map(esc).join(",")];
+  for (const r of rows) lines.push(tableCols.map(c => {
+    if (c.m) { const v = conv(c.m, r.s.col[c.key][r.i]); return v == null ? "" : String(+v.toFixed(4)); }
+    return esc(cellText(c, r));
+  }).join(","));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+  a.download = `weather-${state.range}-${state.units}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+// ---- Filters --------------------------------------------------------------------------
+function segmented(hostId, options, get, set) {
+  const host = document.getElementById(hostId);
+  const draw = () => {
+    host.replaceChildren(...options.map(([value, label]) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.setAttribute("aria-pressed", String(get() === value));
+      b.onclick = () => { set(value); draw(); renderAll(); };
+      return b;
+    }));
+  };
+  draw();
+}
+segmented("range", RANGES.map(r => [r[0], r[1]]), () => state.range, v => { state.range = v; state.page = 0; });
+segmented("units", [["metric", "Metric"], ["us", "US"]], () => state.units, v => state.units = v);
+segmented("tz", [[false, "Local"], [true, "UTC"]], () => state.utc, v => state.utc = v);
+
+const stationHost = document.getElementById("stations");
+for (const s of stations) {
+  const lab = document.createElement("label");
+  lab.className = "station-toggle"; lab.title = s.name;
+  const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = state.selected.has(s.id);
+  cb.onchange = () => { cb.checked ? state.selected.add(s.id) : state.selected.delete(s.id); state.page = 0; renderAll(); };
+  const key = document.createElement("span"); key.className = "key"; key.style.background = colorOf(s.id);
+  lab.append(cb, key, s.id);
+  stationHost.append(lab);
+}
+
+function renderLegend() {
+  const host = document.getElementById("legend");
+  host.replaceChildren();
+  const sel = stations.filter(s => state.selected.has(s.id));
+  if (sel.length < 2) return; // one series needs no legend; the station is named in the summary
+  for (const s of sel) {
+    const item = document.createElement("span");
+    const key = document.createElement("span"); key.className = "key"; key.style.background = colorOf(s.id);
+    item.append(key, `${s.id} · ${s.name}`);
+    host.append(item);
+  }
+}
+function renderSummary() {
+  const n = stations.reduce((a, s) => a + DATA.series[s.id].t.length, 0);
+  const names = stations.length === 1 ? `${stations[0].id} (${stations[0].name})` : `${stations.length} stations`;
+  const span = n ? ` · ${fmtFull(tMin)} to ${fmtFull(tMax)}` : "";
+  document.getElementById("summary").textContent =
+    `${names} · ${n.toLocaleString()} observations${span} · exported from ${DATA.source} at ${fmtFull(Date.parse(DATA.generated) / 1000)}`;
+}
+function renderAll() { renderSummary(); renderLegend(); renderCharts(); renderTable(); }
+
+let resizeTimer;
+addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderCharts, 150); });
+renderAll();
+</script>
+</body>
+</html>
