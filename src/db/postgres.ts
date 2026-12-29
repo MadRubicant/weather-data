@@ -52,6 +52,7 @@ const MIGRATIONS = [
     );
     CREATE INDEX observations_time ON observations(observed_at);
   `,
+  `ALTER TABLE stations ADD COLUMN last_fetched_at timestamptz;`,
 ];
 
 // Any fixed number works; it only has to be the same in every process that migrates.
@@ -188,7 +189,15 @@ export class PostgresDb implements Db {
           JSON.stringify(o.raw),
         ]);
       }
+      await client.query("UPDATE stations SET last_fetched_at = now() WHERE station_id = $1", [stationId]);
     });
+  }
+
+  async oldestFetch() {
+    const [row] = await this.#rows<{ oldest: Date | null }>(
+      "SELECT CASE WHEN count(*) = count(last_fetched_at) THEN min(last_fetched_at) END AS oldest FROM stations",
+    );
+    return row!.oldest;
   }
 
   observations(stationId: string, range?: TimeRange) {

@@ -6,7 +6,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { MEASUREMENTS, MEASUREMENT_COLUMNS, describeDb, openDb, type Db } from "./db/index.ts";
 import { PostgresDb, type PgPool } from "./db/postgres.ts";
 import { SqliteDb } from "./db/sqlite.ts";
-import { renderHtml } from "./export.ts";
+import { keepFresh } from "./ingest.ts";
 import { NwsClient, type Observation, type Station } from "./nws.ts";
 import { createApp } from "./server.ts";
 
@@ -135,12 +135,19 @@ for (const [name, open] of Object.entries(backends)) {
     assert.equal((await db.observations("KSEA")).length, 0);
   });
 
-  test(`${name}: exported page can't be broken by text from the API`, async () => {
+  test(`${name}: knows when the least recently fetched station was fetched`, async () => {
     const db = await open();
-    const name = "</script><!-- $& ";
-    await db.upsertStation({ ...KSEA, name });
-    const json = /id="data">(.*?)<\/script>/s.exec(await renderHtml(db, "test"))![1]!;
-    assert.equal(JSON.parse(json).stations[0].name, name);
+    assert.equal(await db.oldestFetch(), null); // no stations
+    await db.upsertStation(KSEA);
+    await db.upsertStation({ ...KSEA, id: "KBFI" });
+    const before = Date.now() - 1000; // SQLite stores whole seconds
+    await db.upsertObservations("KSEA", []);
+    assert.equal(await db.oldestFetch(), null); // KBFI never was
+    await db.upsertObservations("KBFI", []);
+    const oldest = (await db.oldestFetch())!.getTime();
+    assert.ok(oldest >= before && oldest <= Date.now() + 1000);
+    await db.upsertStation(KSEA); // re-adding a station doesn't forget it
+    assert.ok(await db.oldestFetch());
   });
 }
 
@@ -253,6 +260,45 @@ for (const [name, open] of Object.entries(backends)) {
     });
   });
 }
+
+/** Runs keepFresh for a moment, and returns which stations it fetched. */
+async function fetchedOnStartup(t: TestContext, db: Db): Promise<string[]> {
+  const fetched: string[] = [];
+  const { client } = await fakeNws(t, (req, res) => {
+    const id = req.url!.split("/")[2]!;
+    fetched.push(id);
+    if (id === "KBAD") res.statusCode = 404;
+    res.end(JSON.stringify({ features: [feature(new Date().toISOString())] }));
+  });
+  await assert.rejects(keepFresh(db, client, AbortSignal.timeout(300)), { name: "AbortError" });
+  return fetched;
+}
+
+test("startup fetches everything if any data is over an hour old, and otherwise waits", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const db = new SqliteDb(":memory:");
+  await db.upsertStation(KSEA);
+  await db.upsertStation({ ...KSEA, id: "KBFI" });
+  assert.deepEqual(await fetchedOnStartup(t, db), ["KBFI", "KSEA"]); // never fetched
+  assert.deepEqual(await fetchedOnStartup(t, db), []); // just fetched
+
+  const ago = (minutes: number) => t.mock.method(db, "oldestFetch", async () => new Date(Date.now() - minutes * 60_000));
+  ago(59);
+  assert.deepEqual(await fetchedOnStartup(t, db), []);
+  ago(61);
+  assert.deepEqual(await fetchedOnStartup(t, db), ["KBFI", "KSEA"]);
+});
+
+test("one station failing doesn't stop the others, and it still counts as stale", async (t) => {
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  const db = new SqliteDb(":memory:");
+  await db.upsertStation({ ...KSEA, id: "KBAD" });
+  await db.upsertStation(KSEA);
+  assert.deepEqual(await fetchedOnStartup(t, db), ["KBAD", "KSEA"]);
+  assert.deepEqual((await db.summary()).map((s) => s.count), [0, 1]);
+  assert.equal(await db.oldestFetch(), null);
+});
 
 test("API explains bad requests", async () => {
   const db = new SqliteDb(":memory:");

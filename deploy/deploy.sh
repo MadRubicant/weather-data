@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Deploy to a Linux server over SSH, and run deploy/hourly.sh there from cron.
+# Deploy to a Linux server over SSH, and run it there as a systemd service.
 #
 #   deploy/deploy.sh          (settings come from deploy/deploy.env)
 #
-# Safe to re-run. Everything lives in ~/weather-data on the server, except the exported
-# page. Sudo is used only to create that page, if we can't already write to it.
+# Safe to re-run. Everything lives in ~/weather-data on the server, except the service
+# definition, which is what sudo is needed for.
 #   app/        the code; replaced on every deploy
 #   data/       weather.db, unless DATABASE_URL points elsewhere; never replaced by a deploy
 #   node/       our own Node, separate from any system one
 #   .env        settings, rewritten on every deploy
-#   fetch.log   output of the hourly runs
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,7 +21,7 @@ if [[ ! -f deploy/deploy.env ]]; then
 fi
 source deploy/deploy.env
 : "${DEPLOY_HOST:?set it in deploy/deploy.env}" "${NWS_USER_AGENT:?set it in deploy/deploy.env}"
-: "${EXPORT_PATH:=/var/www/html/weather-export.html}" "${DATABASE_URL:=data/weather.db}"
+: "${DATABASE_URL:=data/weather.db}" "${PORT:=3000}"
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -38,23 +37,23 @@ pnpm --silent check
 pnpm --silent test >"$tmp/test.log" 2>&1 || { cat "$tmp/test.log"; exit 1; }
 
 step "Uploading $(git describe --always --dirty) to $DEPLOY_HOST"
-remote 'for c in curl rsync crontab flock; do
+remote 'for c in curl rsync systemctl; do
           command -v $c >/dev/null || { echo "error: the server needs $c installed" >&2; exit 1; }
         done
         mkdir -p weather-data/app weather-data/data'
 upload --delete --exclude node_modules --exclude '*.test.ts' \
-  src deploy/hourly.sh package.json pnpm-lock.yaml "$DEPLOY_HOST:weather-data/app/"
+  src deploy/weather-data.service package.json pnpm-lock.yaml "$DEPLOY_HOST:weather-data/app/"
 remote 'umask 077; cat > weather-data/.env' <<EOF
 DATABASE_URL="$DATABASE_URL"
-WEATHER_EXPORT="$EXPORT_PATH"
+PORT=$PORT
 NWS_USER_AGENT="$NWS_USER_AGENT"
 EOF
 
 step "Installing on the server"
-remote bash -s -- "$NODE_VERSION" "$EXPORT_PATH" <<'REMOTE'
+remote bash -s -- "$NODE_VERSION" "$PORT" <<'REMOTE'
 set -euo pipefail
 cd ~/weather-data
-version=$1 export_path=$2
+version=$1 port=$2
 
 case $(uname -m) in
   x86_64) arch=x64 ;;
@@ -85,28 +84,31 @@ export PATH=$PWD/node/bin:$PATH
   CI=true npx --yes "$pnpm" install --prod --frozen-lockfile
 )
 
-if [[ ! -w $export_path ]]; then
-  sudo -n touch "$export_path"
-  sudo -n chown "$(id -un)" "$export_path"
-fi
-
-echo "running the hourly job once"
-app/hourly.sh
-node/bin/node app/src/main.ts status
-
-# When this becomes a long-running server, replace the cron entry with a systemd service.
-# Replace our own cron line and keep everyone else's. "no crontab" is fine, but on any
-# other error stop, rather than risk writing back an incomplete crontab.
+# The service fetches for itself now, so remove the cron job that earlier versions installed.
 marker='# weather-data: hourly fetch'
-if ! current=$(LC_ALL=C crontab -l 2>&1); then
-  [[ $current == *"no crontab for"* ]] || { echo "error: crontab: $current" >&2; exit 1; }
-  current=
+if current=$(crontab -l 2>/dev/null) && grep -qF "$marker" <<<"$current"; then
+  echo "removing the old cron job"
+  { grep -vF "$marker" <<<"$current" || true; } | crontab -
+  rm -f app/hourly.sh
 fi
-{
-  grep -vF "$marker" <<<"$current" | sed '/./,$!d' || true
-  echo "17 * * * * ~/weather-data/app/hourly.sh >> ~/weather-data/fetch.log 2>&1 $marker"
-} | crontab -
-echo "cron: $(crontab -l | grep -F "$marker")"
+
+echo "restarting the service"
+sudo -n install -m 644 app/weather-data.service /etc/systemd/system/
+sudo -n systemctl daemon-reload
+sudo -n systemctl enable --quiet weather-data
+started=$(date '+%F %T')
+sudo -n systemctl restart weather-data
+for ((i = 0; ; i++)); do
+  if curl -fsS "localhost:$port/healthz" 2>/dev/null; then break; fi
+  if ((i == 20)); then
+    echo "error: the service isn't answering. Its log:" >&2
+    sudo -n journalctl -u weather-data --since "$started" --no-pager >&2
+    exit 1
+  fi
+  sleep 1
+done
+echo
+node/bin/node app/src/main.ts status
 REMOTE
 
 step "Deployed"

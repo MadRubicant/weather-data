@@ -1,0 +1,18 @@
+# Installed to /etc/systemd/system by deploy.sh. Assumes the app belongs to `ubuntu`.
+[Unit]
+Description=Weather data web server
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/weather-data
+ExecStart=/home/ubuntu/weather-data/node/bin/node app/src/main.ts serve
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

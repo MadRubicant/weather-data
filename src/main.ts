@@ -1,13 +1,11 @@
 #!/usr/bin/env node
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { Command, InvalidArgumentError, Option } from "commander";
 import { describeDb, openDb, type Db } from "./db/index.ts";
-import { renderHtml } from "./export.ts";
+import { fetchStation, keepFresh } from "./ingest.ts";
 import { DEFAULT_BASE_URL, NwsClient, isoSeconds } from "./nws.ts";
 import { createApp } from "./server.ts";
-
-const HOUR = 3_600_000;
 
 // Each environment keeps its settings in a .env file (see .env.example).
 // Variables that are already set win over the file.
@@ -92,12 +90,7 @@ program
       // Not an error: a newly deployed server has no stations yet.
       if (ids.length === 0) console.log("no stations tracked yet: start with `add <STATION>`, e.g. `add KSEA`");
       for (const id of ids) {
-        // Re-fetch a little overlap so late or revised observations get picked up.
-        const latest = await db.latestObservation(id);
-        const since = new Date(latest ? latest.getTime() - 3 * HOUR : Date.now() - backfillDays * 24 * HOUR);
-        const observations = await nws.observationsSince(id, since);
-        await db.upsertObservations(id, observations);
-        console.log(`${id}: ${observations.length} observations since ${isoSeconds(since)}`);
+        await fetchStation(db, nws, id, backfillDays);
       }
     }),
   );
@@ -117,35 +110,22 @@ program
   );
 
 program
-  .command("export")
-  .description("write a self-contained HTML page for exploring the data")
-  .addOption(
-    new Option("-o, --output <path>", "output file").env("WEATHER_EXPORT").default("weather-export.html"),
-  )
-  .action(({ output }: { output: string }) =>
-    withDb(async (db) => {
-      const html = await renderHtml(db, describeDb(globals().db));
-      writeFileSync(output, html);
-      console.log(`wrote ${output} (${Math.round(Buffer.byteLength(html) / 1024)} KB)`);
-    }),
-  );
-
-program
   .command("serve")
-  .description("run the web server")
+  .description("run the web server, keeping the data at most an hour old")
   .addOption(new Option("--port <n>", "port to listen on").env("PORT").default(3000).argParser(number))
   .addOption(new Option("--host <address>", "address to listen on").env("HOST").default("127.0.0.1"))
   .action(async ({ port, host }: { port: number; host: string }) => {
     // Never closed: this runs until the process is stopped.
     const db = await openDb(globals().db);
-    const server = serve({ fetch: createApp(db).fetch, port, hostname: host }, () =>
-      console.log(`listening on http://${host}:${port} (database: ${describeDb(globals().db)})`),
-    );
+    const server = serve({ fetch: createApp(db).fetch, port, hostname: host }, () => {
+      console.log(`listening on http://${host}:${port} (database: ${describeDb(globals().db)})`);
+      void keepFresh(db, client());
+    });
     server.on("error", (e) => {
       console.error(`error: ${e.message}`);
       process.exit(1);
     });
-    // Finish the requests in progress, then stop.
+    // Finish the requests in progress, then stop. A half-done fetch is rolled back.
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       process.once(signal, () => server.close(() => process.exit(0)));
     }

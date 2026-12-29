@@ -49,8 +49,13 @@ export interface Db {
   upsertStation(station: Station): Promise<void>;
   stations(): Promise<Station[]>;
   latestObservation(stationId: string): Promise<Date | null>;
-  /** Inserts observations, replacing any we already have (NWS sometimes revises recent ones). */
+  /**
+   * Records a fetch: inserts its observations, replacing any we already have (NWS sometimes
+   * revises recent ones), and notes when it happened, even if there were none.
+   */
   upsertObservations(stationId: string, observations: Observation[]): Promise<void>;
+  /** When the least recently fetched station was fetched; null if any never was, or there are none. */
+  oldestFetch(): Promise<Date | null>;
   /** A station's observations, oldest first, without raw_json; optionally only from <= time < to. */
   observations(stationId: string, range?: TimeRange): Promise<ObservationRow[]>;
   summary(): Promise<StationSummary[]>;

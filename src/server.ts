@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { Hono } from "hono";
 import { weatherApi } from "./api/weather.ts";
 import type { Db } from "./db/index.ts";
+import { isoSeconds } from "./nws.ts";
 
 const PAGE = new URL("./web/index.html", import.meta.url);
 
@@ -17,10 +18,13 @@ export function createApp(db: Db) {
 
   app.route("/api/weather", weatherApi(db));
 
-  /** For monitoring: succeeds if the server is up and can reach its database. */
+  /**
+   * For monitoring: succeeds if the server is up and can reach its database. Every station
+   * has been fetched since `fetched_at`; if that's over an hour or so ago, fetches are failing.
+   */
   app.get("/healthz", async (c) => {
-    await db.stations();
-    return c.json({ ok: true });
+    const oldest = await db.oldestFetch();
+    return c.json({ ok: true, fetched_at: oldest && isoSeconds(oldest) });
   });
 
   app.notFound((c) => c.json({ error: "not found" }, 404));

@@ -45,6 +45,7 @@ const MIGRATIONS = [
     );
     CREATE INDEX observations_time ON observations(observed_at);
   `,
+  `ALTER TABLE stations ADD COLUMN last_fetched_at TEXT;`,
 ];
 
 const toDate = (text: string | null) => (text === null ? null : new Date(text));
@@ -128,7 +129,19 @@ export class SqliteDb implements Db {
           JSON.stringify(o.raw),
         );
       }
+      this.#db
+        .prepare("UPDATE stations SET last_fetched_at = ? WHERE station_id = ?")
+        .run(isoSeconds(new Date()), stationId);
     });
+  }
+
+  async oldestFetch() {
+    const row = this.#db
+      .prepare(
+        "SELECT CASE WHEN count(*) = count(last_fetched_at) THEN min(last_fetched_at) END AS oldest FROM stations",
+      )
+      .get() as { oldest: string | null };
+    return toDate(row.oldest);
   }
 
   async observations(stationId: string, range?: TimeRange) {
