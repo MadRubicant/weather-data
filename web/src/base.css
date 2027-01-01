@@ -1,0 +1,32 @@
+/* Defaults for plain HTML elements. The values come from theme.css. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: var(--font-size) / var(--line-height) var(--font);
+}
+
+h1 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--font-size-title);
+  font-weight: var(--weight-strong);
+}
+
+p {
+  margin: 0 0 var(--space-3);
+}
+
+a {
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
