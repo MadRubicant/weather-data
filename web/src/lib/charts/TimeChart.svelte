@@ -238,6 +238,7 @@
                   class={dark.current ? "dark" : "light"}
                   stroke={s.color}
                   strokeWidth={2}
+                  fill="none"
                   defined={(p: Point) => p.v !== null}
                 />
               {/each}
