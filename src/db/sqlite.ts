@@ -164,12 +164,12 @@ export class SqliteDb implements Db {
            WHERE station_id = ? AND observed_at BETWEEN ? AND ?`,
         )
         .all(stationId, times[0] ?? "", times.at(-1) ?? "") as { observed_at: string; raw_hash: Uint8Array }[];
-      const changed = changedObservations(
+      const { changed, payloads } = changedObservations(
         observations,
         new Map(stored.map((r) => [Date.parse(r.observed_at), Buffer.from(r.raw_hash).toString("hex")])),
       );
       count = changed.length;
-      this.#archive.append(changed.map((o) => o.raw), fetchedAt);
+      this.#archive.append(payloads, fetchedAt);
       const insert = this.#db.prepare(
         `INSERT OR REPLACE INTO observations (${INSERT_COLUMNS.join(", ")})
          VALUES (${INSERT_COLUMNS.map(() => "?").join(", ")})`,

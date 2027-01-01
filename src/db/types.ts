@@ -50,11 +50,26 @@ export const observationValues = (o: Observation) => [
   ...extraValues(o),
 ];
 
-/** The observations that are new or that NWS has revised, given the stored hashes by time. */
+/**
+ * The observations that are new or that NWS has revised, given the stored hashes by time, and the
+ * payloads to archive for them.
+ *
+ * Should NWS ever send different readings for the same time, both are archived but only one can be
+ * stored. It has to be the same one every time, or they'd keep replacing each other: the one from
+ * a METAR, then the one with the most measurements, then whichever hash sorts last.
+ */
 export function changedObservations(observations: Observation[], stored: Map<number, string>) {
-  return observations
-    .map((o) => ({ ...o, hash: rawHash(o.raw) }))
-    .filter((o) => stored.get(o.timestamp.getTime()) !== o.hash);
+  const hashed = observations.map((o) => ({ ...o, hash: rawHash(o.raw) }));
+  const rank = (o: Observation) =>
+    (o.rawMessage ? 100 : 0) + Object.values(MEASUREMENTS).filter((field) => o[field] !== null).length;
+  const best = new Map<number, (typeof hashed)[number]>();
+  for (const o of hashed) {
+    const time = o.timestamp.getTime(), other = best.get(time);
+    if (!other || rank(o) > rank(other) || (rank(o) === rank(other) && o.hash > other.hash)) best.set(time, o);
+  }
+  const changed = [...best.values()].filter((o) => stored.get(o.timestamp.getTime()) !== o.hash);
+  const times = new Set(changed.map((o) => o.timestamp.getTime()));
+  return { changed, payloads: hashed.filter((o) => times.has(o.timestamp.getTime())).map((o) => o.raw) };
 }
 
 /**

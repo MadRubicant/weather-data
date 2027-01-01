@@ -231,12 +231,12 @@ export class PostgresDb implements Db {
         [stationId, times[0] ?? null, times.at(-1) ?? null],
       );
       const stored = rows as { observed_at: Date; raw_hash: Uint8Array }[];
-      const changed = changedObservations(
+      const { changed, payloads } = changedObservations(
         observations,
         new Map(stored.map((r) => [r.observed_at.getTime(), Buffer.from(r.raw_hash).toString("hex")])),
       );
       count = changed.length;
-      this.#archive.append(changed.map((o) => o.raw), fetchedAt);
+      this.#archive.append(payloads, fetchedAt);
       for (const o of changed) {
         await client.query(sql, [
           stationId,

@@ -173,6 +173,30 @@ for (const [name, open] of Object.entries(backends)) {
     assert.deepEqual((await db.observations("KSEA")).map((r) => r.temperature_c), [1, 3, 4]);
   });
 
+  test(`${name}: of different readings for the same time, always stores the same one`, async () => {
+    const archive = new RawArchive(tempDir());
+    const db = await open(archive);
+    await db.upsertStation(KSEA);
+    const at = "2026-12-01T22:00:00Z", day = new Date("2026-12-01T23:30:00Z");
+    const metar = observation(at, { rawMessage: "KSEA 012200Z", temperature: 1 });
+    const fuller = observation(at, { temperature: 2, dewpoint: 1 });
+    const bare = observation(at, { temperature: 3 });
+    const twin = observation(at, { temperature: 4 }); // as good as `bare`
+    const stored = async () => (await db.observations("KSEA")).map((r) => r.temperature_c);
+
+    assert.equal(await db.upsertObservations("KSEA", [bare, twin], day), 1);
+    const first = await stored();
+    assert.equal(await db.upsertObservations("KSEA", [twin, bare], day), 0); // in any order
+    assert.deepEqual(await stored(), first);
+    assert.equal(archive.readDay(day).length, 2); // both kept, once
+
+    assert.equal(await db.upsertObservations("KSEA", [fuller, bare], day), 1);
+    assert.deepEqual(await stored(), [2]);
+    assert.equal(await db.upsertObservations("KSEA", [fuller, metar, bare], day), 1);
+    assert.deepEqual(await stored(), [1]);
+    assert.equal(await db.upsertObservations("KSEA", [bare, metar, fuller], day), 0);
+  });
+
   test(`${name}: stores nothing if the payloads can't be archived`, async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "nws"), ""); // a file where the archive's folder should be
@@ -643,6 +667,20 @@ test("postgres: losing the connection during a transaction is an error, not a cr
   failing = false;
   assert.equal(await db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z")]), 1);
   assert.equal(released.at(-1), false);
+});
+
+test("backfillDays only applies to a station with no data", async (t) => {
+  const starts: number[] = [];
+  const { client } = await fakeNws(t, (req, res) => {
+    starts.push(Date.parse(new URL(req.url!, "http://x").searchParams.get("start")!));
+    res.end('{"features":[]}');
+  });
+  const db = memoryDb(), archive = new RawArchive(tempDir()), hoursAgo = (h: number) => Date.now() - h * 3_600_000;
+  await db.upsertStation(KSEA);
+  await fetchStation(db, client, archive, "KSEA", 1);
+  await db.upsertObservations("KSEA", [observation(new Date(hoursAgo(96)).toISOString())]);
+  await fetchStation(db, client, archive, "KSEA", 1); // must not skip the days in between
+  for (const [i, hours] of [24, 99].entries()) assert.ok(Math.abs(starts[i]! - hoursAgo(hours)) < 5000);
 });
 
 test("requests are spaced out", async (t) => {

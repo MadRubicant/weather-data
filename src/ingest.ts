@@ -13,12 +13,15 @@ const DAY = 24 * HOUR;
 /** A station fetched longer ago than this is overdue, and doesn't wait for its turn. */
 const OVERDUE = 75 * MINUTE;
 
-/** Fetches a station's observations since the last one we have. Returns how many were new or revised. */
+/**
+ * Fetches a station's observations since the last one we have, or for `backfillDays` if there are
+ * none. Returns how many were new or revised.
+ */
 export async function fetchStation(db: Db, nws: NwsClient, archive: RawArchive, id: string, backfillDays = 7) {
   // Re-fetch a little overlap so late or revised observations get picked up.
   const latest = await db.latestObservation(id);
-  const oldest = Date.now() - backfillDays * DAY;
-  const since = new Date(latest ? Math.max(latest.getTime() - 3 * HOUR, oldest) : oldest);
+  const daysAgo = (days: number) => Date.now() - days * DAY;
+  const since = new Date(latest ? Math.max(latest.getTime() - 3 * HOUR, daysAgo(7)) : daysAgo(backfillDays));
   const { observations, skipped, bad } = await nws.observationsSince(id, since);
   archive.append(skipped, new Date()); // so they can be looked at, and recovered if we were too strict
   // One bad reading is a fluke, but if they all are, the API has probably changed.
