@@ -74,9 +74,16 @@ h2 { font-size: 15px; font-weight: 600; margin: 32px 0 8px; }
 .picker { position: relative; }
 .picker input {
   font: inherit; font-size: 13px; color: var(--text-primary); background: var(--surface-1);
-  border: 1px solid var(--border); border-radius: 8px; padding: 4px 9px; width: 190px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 4px 28px 4px 9px; width: 190px;
 }
 .picker input::placeholder { color: var(--text-secondary); opacity: 1; }
+#search-clear {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  font: inherit; line-height: 1; color: var(--text-secondary); background: none; border: 0;
+  border-radius: 5px; padding: 4px 6px; cursor: pointer;
+}
+#search-clear:hover { background: var(--hover-wash); color: var(--text-primary); }
+.picker input:placeholder-shown + #search-clear { display: none; } /* nothing to clear */
 .picker-menu {
   position: absolute; top: calc(100% + 4px); left: 0; width: min(380px, calc(100vw - 40px));
   background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
@@ -156,6 +163,7 @@ tbody tr:hover { background: var(--hover-wash); }
       <div class="picker" id="picker">
         <input id="station-search" type="text" autocomplete="off" spellcheck="false" role="combobox"
           aria-label="Add a station" aria-autocomplete="list" aria-expanded="false" aria-controls="station-options">
+        <button id="search-clear" type="button" aria-label="Clear search" title="Clear search">×</button>
         <div class="picker-menu" id="station-menu" hidden>
           <ul id="station-options" role="listbox" aria-label="Stations" aria-multiselectable="true"></ul>
           <p id="station-more"></p>
@@ -801,17 +809,27 @@ function closeMenu() {
   search.setAttribute("aria-expanded", "false");
   search.removeAttribute("aria-activedescendant");
 }
-/** Leaves the menu open, to choose several. */
+/** Leaves the menu open with the same matches, to choose several. */
 function choose(i) {
   const s = options[i];
   if (!s || (chosen.length >= MAX_STATIONS && !chosen.some(c => c.id === s.id))) return;
   toggleStation(s.id);
-  if (search.value) { search.value = ""; active = -1; }
   renderMenu();
 }
 search.addEventListener("focus", renderMenu);
 search.addEventListener("click", () => { if (menu.hidden) renderMenu(); });
-search.addEventListener("input", () => { active = search.value.trim() ? 0 : -1; renderMenu(); });
+search.addEventListener("input", () => {
+  active = search.value.trim() ? 0 : -1;
+  renderMenu();
+  optionList.scrollTop = 0; // the best matches are at the top
+});
+const clearButton = document.getElementById("search-clear");
+clearButton.addEventListener("mousedown", e => e.preventDefault()); // keep the focus in the search box
+clearButton.addEventListener("click", () => {
+  search.value = "";
+  search.focus();
+  search.dispatchEvent(new Event("input"));
+});
 search.addEventListener("keydown", e => {
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
