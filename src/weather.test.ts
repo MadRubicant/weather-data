@@ -236,9 +236,15 @@ for (const [name, open] of Object.entries(backends)) {
     await db.upsertStation({ ...at("KSFO", "NV"), name: "San Francisco", timeZone: "America/Los_Angeles" });
     await db.upsertObservations("KSFO", [], day2);
     assert.deepEqual(await db.stationsToFetch(["CA"], []), [
-      { id: "KNEW", lastFetchedAt: null },
-      { id: "KSFO", lastFetchedAt: day2 },
+      { id: "KNEW", lastFetchedAt: null, notFoundAt: null },
+      { id: "KSFO", lastFetchedAt: day2, notFoundAt: null },
     ]);
+
+    // A station is missing until something is fetched for it.
+    await db.markNotFound("KSFO", day2);
+    assert.deepEqual((await db.stationsToFetch([], ["KSFO"]))[0]!.notFoundAt, day2);
+    await db.upsertObservations("KSFO", [], day2);
+    assert.equal((await db.stationsToFetch([], ["KSFO"]))[0]!.notFoundAt, null);
     const sfo = (await db.stations()).find((s) => s.id === "KSFO")!;
     assert.deepEqual([sfo.name, sfo.region], ["San Francisco", "CA"]);
   });
@@ -508,10 +514,17 @@ test("the fetcher catches up on overdue stations in its regions, then waits", as
   assert.equal(stations.get("KSFO")!.name, "KSFO Airport");
   assert.equal(stations.get("KSEA")!.region, "WA"); // known now, but not fetched
 
-  // After a restart, the list is still current and nothing that worked is due.
+  // After a restart, the list is still current, nothing that worked is due, and we remember
+  // that KBAD doesn't exist.
   const noList = async () => assert.fail("shouldn't download the list again");
   const second = await runFetcher(t, db, { list: noList });
   assert.deepEqual(second.fetched, []);
+  assert.ok(!second.lines.some((l) => l.startsWith("KBAD")));
+  assert.ok(second.lines.some((l) => l.startsWith("fetching 2 stations")));
+
+  // A day later, it gets another try.
+  await db.markNotFound("KBAD", new Date(Date.now() - 25 * 3_600_000));
+  assert.ok((await runFetcher(t, db, { list: noList })).lines.some((l) => l.startsWith("KBAD: fetch failed")));
   assert.ok(!second.lines.some((l) => l.includes("shouldn't")));
 
   // The one that's been waiting longest goes first.
@@ -670,6 +683,14 @@ test("postgres: losing the connection during a transaction is an error, not a cr
   assert.equal(released.at(-1), false);
 });
 
+test("healthz doesn't count stations that NWS doesn't have as overdue", async () => {
+  const db = memoryDb();
+  await db.listStations(CA, new Date());
+  await db.markNotFound("KBAD", new Date());
+  const res = await createApp(db, { regions: ["CA"], stations: [] }).request("/healthz");
+  assert.deepEqual(await res.json(), { ok: true, regions: ["CA"], stations: 3, overdue: 2, not_found: 1 });
+});
+
 test("backfillDays only applies to a station with no data", async (t) => {
   const starts: number[] = [];
   const { client } = await fakeNws(t, (req, res) => {
@@ -714,7 +735,7 @@ test("healthz counts the stations that are overdue", async () => {
   await db.upsertObservations("KSFO", []);
   await db.upsertObservations("KOAK", [], new Date(Date.now() - 3 * 3_600_000));
   const res = await createApp(db, { regions: ["CA"], stations: ["KNOPE"] }).request("/healthz");
-  assert.deepEqual(await res.json(), { ok: true, regions: ["CA"], stations: 4, overdue: 3 });
+  assert.deepEqual(await res.json(), { ok: true, regions: ["CA"], stations: 4, overdue: 3, not_found: 0 });
 });
 
 test("API explains bad requests", async () => {

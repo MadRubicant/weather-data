@@ -6,7 +6,7 @@
 
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
-import type { Db } from "./db/index.ts";
+import type { Db, StationToFetch } from "./db/index.ts";
 import type { Station } from "./nws.ts";
 
 export const STATION_LIST_URL = "https://aviationweather.gov/data/cache/stations.cache.json.gz";
@@ -37,11 +37,20 @@ export function parseStationIds(text: string): string[] {
 }
 
 /** The selected stations. Ones asked for by id are included even if we don't have them yet. */
-export async function selectedStations(db: Db, { regions, stations }: Selection) {
+export async function selectedStations(db: Db, { regions, stations }: Selection): Promise<StationToFetch[]> {
   const known = await db.stationsToFetch(regions, stations);
   const ids = new Set(known.map((s) => s.id));
-  return [...known, ...stations.filter((id) => !ids.has(id)).map((id) => ({ id, lastFetchedAt: null }))];
+  return [...known, ...stations.filter((id) => !ids.has(id)).map((id) => ({ id, lastFetchedAt: null, notFoundAt: null }))];
 }
+
+const DAY = 86_400_000;
+
+/**
+ * Whether to leave a station alone because NWS doesn't have it. The station list has a few that
+ * the API doesn't, so they're only tried once a day.
+ */
+export const isMissing = (s: StationToFetch, now = Date.now()) =>
+  s.notFoundAt !== null && now - s.notFoundAt.getTime() < DAY;
 
 /** Parses a list of state and territory codes, like "CA, OR, PR". May be empty. */
 export function parseRegions(text: string): string[] {

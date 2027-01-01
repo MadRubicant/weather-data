@@ -2,9 +2,9 @@
 
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Db } from "./db/index.ts";
-import type { NwsClient, Station } from "./nws.ts";
+import { NotFoundError, type NwsClient, type Station } from "./nws.ts";
 import type { RawArchive } from "./raw.ts";
-import { selectedStations, type Selection } from "./stations.ts";
+import { isMissing, selectedStations, type Selection } from "./stations.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -74,7 +74,8 @@ export async function keepFresh({ db, nws, archive, selection, stationList, sign
       }
 
       const now = Date.now();
-      const stations = (await selectedStations(db, selection)).map(({ id, lastFetchedAt }) => ({
+      const selected = await selectedStations(db, selection);
+      const stations = selected.filter((s) => !isMissing(s, now)).map(({ id, lastFetchedAt }) => ({
         id,
         isNew: !lastFetchedAt,
         last: Math.max(lastFetchedAt?.getTime() ?? 0, attempted.get(id) ?? 0),
@@ -85,6 +86,8 @@ export async function keepFresh({ db, nws, archive, selection, stationList, sign
         const overdue = stations.filter((s) => now - s.last > OVERDUE).length;
         const where = [...regions, ...(selection.stations.length ? [`${selection.stations.length} chosen by id`] : [])];
         console.log(`fetching ${stations.length} stations every hour (${where.join(", ")}); ${overdue} are overdue`);
+        const missing = selected.length - stations.length;
+        if (missing) console.log(`NWS doesn't have ${missing} more, so they're only tried once a day`);
         stats = { fetched: 0, failed: 0, changed: 0 };
         nextReport = now + HOUR;
         await compress();
@@ -107,6 +110,7 @@ export async function keepFresh({ db, nws, archive, selection, stationList, sign
         stats.changed += await fetchStation(db, nws, archive, next.id);
         stats.fetched++;
       } catch (e) {
+        if (e instanceof NotFoundError) await db.markNotFound(next.id, new Date());
         stats.failed++;
         console.error(`${next.id}: fetch failed: ${errorLine(e)}`);
       }

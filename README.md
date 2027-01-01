@@ -39,7 +39,8 @@ downloaded once a day. A station that leaves the list, or whose state is taken o
 
 Requests are spread evenly over the hour, and never more than one a second. New stations, and
 ones that are overdue because the server was off, go first. Each fetch picks up from the
-newest stored observation, with 3 hours of overlap so revised readings get replaced. NWS only
+newest stored observation, with 3 hours of overlap so revised readings get replaced. The list has
+a few stations that the API doesn't; those are only tried once a day. NWS only
 serves about the **last 7 days**, so anything older than that when we start is out of reach.
 
 Each measurement is stored in one unit, and has always arrived in it. If one ever arrives in
@@ -55,7 +56,7 @@ sense at all, or are dated in the future, are logged and only kept as raw payloa
 | `GET /` | the dashboard: the last 7 days, for up to 8 stations. `/?stations=KSEA,KBFI` opens those |
 | `GET /api/weather/stations` | every station we have, and the dates each has data for |
 | `GET /api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-29` | one station's observations |
-| `GET /healthz` | whether the server can reach its database, and how many stations are overdue for a fetch |
+| `GET /healthz` | whether the server can reach its database, how many stations are overdue for a fetch, and how many NWS doesn't have |
 
 `from` is included and `to` isn't. They can be dates or times, and default to the last
 7 days; a request can cover up to 366 days. Field names and units match the database.

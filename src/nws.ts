@@ -136,6 +136,9 @@ const observationPage = z.object({
 /** UTC ISO-8601 without milliseconds: the one timestamp format used everywhere. */
 export const isoSeconds = (d: Date) => d.toISOString().slice(0, 19) + "Z";
 
+/** NWS says that what we asked for doesn't exist. */
+export class NotFoundError extends Error {}
+
 export class NwsClient {
   readonly #baseUrl: string;
   readonly #userAgent: string;
@@ -188,6 +191,7 @@ export class NwsClient {
         lastError = new Error(`${url}: HTTP ${res.status}`);
         continue;
       }
+      if (res.status === 404) throw new NotFoundError(`${url}: HTTP 404: ${body}`);
       if (!res.ok) throw new Error(`${url}: HTTP ${res.status}: ${body}`);
       try {
         return schema.parse(JSON.parse(body));

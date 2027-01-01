@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { Hono } from "hono";
 import { weatherApi } from "./api/weather.ts";
 import type { Db } from "./db/index.ts";
-import { selectedStations, type Selection } from "./stations.ts";
+import { isMissing, selectedStations, type Selection } from "./stations.ts";
 
 const PAGE = new URL("./web/index.html", import.meta.url);
 
@@ -24,11 +24,19 @@ export function createApp(db: Db, selection: Selection = { regions: [], stations
   /**
    * For monitoring: succeeds if the server is up and can reach its database. Stations should be
    * fetched every hour, so if many are `overdue` (two hours), fetches are failing.
+   * `not_found` are ones that NWS doesn't have, which aren't overdue.
    */
   app.get("/healthz", async (c) => {
     const stations = await selectedStations(db, selection);
-    const overdue = stations.filter((s) => Date.now() - (s.lastFetchedAt?.getTime() ?? 0) > OVERDUE_MS);
-    return c.json({ ok: true, regions: selection.regions, stations: stations.length, overdue: overdue.length });
+    const missing = stations.filter((s) => isMissing(s));
+    const overdue = stations.filter((s) => !isMissing(s) && Date.now() - (s.lastFetchedAt?.getTime() ?? 0) > OVERDUE_MS);
+    return c.json({
+      ok: true,
+      regions: selection.regions,
+      stations: stations.length,
+      overdue: overdue.length,
+      not_found: missing.length,
+    });
   });
 
   app.notFound((c) => c.json({ error: "not found" }, 404));

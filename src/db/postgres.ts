@@ -12,6 +12,7 @@ import {
   type Db,
   type ObservationRow,
   type StationSummary,
+  type StationToFetch,
   type TimeRange,
 } from "./types.ts";
 
@@ -82,6 +83,7 @@ export const MIGRATIONS: (string | ((client: Queryable, archive: RawArchive) => 
   `ALTER TABLE stations
      ADD COLUMN region    text,         -- state or territory code
      ADD COLUMN listed_at timestamptz   -- when it was last in the station list`,
+  `ALTER TABLE stations ADD COLUMN not_found_at timestamptz;  -- when NWS last said it doesn't have it`,
 ];
 
 // Any fixed number works; it only has to be the same in every process that migrates.
@@ -246,7 +248,7 @@ export class PostgresDb implements Db {
           fetchedAt,
         ]);
       }
-      await client.query("UPDATE stations SET last_fetched_at = $1 WHERE station_id = $2", [fetchedAt, stationId]);
+      await client.query("UPDATE stations SET last_fetched_at = $1, not_found_at = NULL WHERE station_id = $2", [fetchedAt, stationId]);
     });
     return count;
   }
@@ -272,8 +274,8 @@ export class PostgresDb implements Db {
   }
 
   stationsToFetch(regions: string[], ids: string[]) {
-    return this.#rows<{ id: string; lastFetchedAt: Date | null }>(
-      `SELECT s.station_id AS id, s.last_fetched_at AS "lastFetchedAt"
+    return this.#rows<StationToFetch>(
+      `SELECT s.station_id AS id, s.last_fetched_at AS "lastFetchedAt", s.not_found_at AS "notFoundAt"
        FROM stations s
        LEFT JOIN (SELECT region, max(listed_at) AS listed_at FROM stations GROUP BY region) latest
          ON latest.region = s.region AND latest.listed_at = s.listed_at
@@ -281,6 +283,10 @@ export class PostgresDb implements Db {
        ORDER BY id`,
       [regions, ids],
     );
+  }
+
+  async markNotFound(stationId: string, at: Date) {
+    await this.#pool.query("UPDATE stations SET not_found_at = $1 WHERE station_id = $2", [at, stationId]);
   }
 
   observations(stationId: string, range?: TimeRange) {

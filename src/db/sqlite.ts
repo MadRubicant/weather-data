@@ -82,6 +82,7 @@ export const MIGRATIONS: (string | ((db: DatabaseSync, archive: RawArchive) => v
   },
   `ALTER TABLE stations ADD COLUMN region TEXT;     -- state or territory code
    ALTER TABLE stations ADD COLUMN listed_at TEXT;  -- when it was last in the station list`,
+  `ALTER TABLE stations ADD COLUMN not_found_at TEXT;  -- when NWS last said it doesn't have it`,
 ];
 
 const toDate = (text: string | null) => (text === null ? null : new Date(text));
@@ -184,7 +185,7 @@ export class SqliteDb implements Db {
         );
       }
       this.#db
-        .prepare("UPDATE stations SET last_fetched_at = ? WHERE station_id = ?")
+        .prepare("UPDATE stations SET last_fetched_at = ?, not_found_at = NULL WHERE station_id = ?")
         .run(isoSeconds(fetchedAt), stationId);
     });
     return count;
@@ -213,7 +214,7 @@ export class SqliteDb implements Db {
   async stationsToFetch(regions: string[], ids: string[]) {
     const rows = this.#db
       .prepare(
-        `SELECT s.station_id AS id, s.last_fetched_at AS at
+        `SELECT s.station_id AS id, s.last_fetched_at AS at, s.not_found_at AS notFoundAt
          FROM stations s
          LEFT JOIN (SELECT region, max(listed_at) AS listed_at FROM stations GROUP BY region) latest
            ON latest.region = s.region AND latest.listed_at = s.listed_at
@@ -221,8 +222,16 @@ export class SqliteDb implements Db {
             OR s.station_id IN (SELECT value FROM json_each(?))
          ORDER BY id`,
       )
-      .all(JSON.stringify(regions), JSON.stringify(ids)) as { id: string; at: string | null }[];
-    return rows.map((r) => ({ id: r.id, lastFetchedAt: toDate(r.at) }));
+      .all(JSON.stringify(regions), JSON.stringify(ids)) as {
+      id: string;
+      at: string | null;
+      notFoundAt: string | null;
+    }[];
+    return rows.map((r) => ({ id: r.id, lastFetchedAt: toDate(r.at), notFoundAt: toDate(r.notFoundAt) }));
+  }
+
+  async markNotFound(stationId: string, at: Date) {
+    this.#db.prepare("UPDATE stations SET not_found_at = ? WHERE station_id = ?").run(isoSeconds(at), stationId);
   }
 
   async observations(stationId: string, range?: TimeRange) {

@@ -107,6 +107,13 @@ export type StationSummary = {
 };
 
 /** What the rest of the app needs from a database. */
+export interface StationToFetch {
+  id: string;
+  lastFetchedAt: Date | null;
+  /** When NWS last said that it doesn't have this station, if that's still how it is. */
+  notFoundAt: Date | null;
+}
+
 export interface Db {
   upsertStation(station: Station): Promise<void>;
   stations(): Promise<Station[]>;
@@ -122,7 +129,9 @@ export interface Db {
   /** When each region's stations were last listed. */
   regionsListedAt(): Promise<Map<string, Date>>;
   /** The stations in these regions, as of the last time each was listed, and any with these ids. */
-  stationsToFetch(regions: string[], ids: string[]): Promise<{ id: string; lastFetchedAt: Date | null }[]>;
+  stationsToFetch(regions: string[], ids: string[]): Promise<StationToFetch[]>;
+  /** Notes that NWS doesn't have this station, until something is fetched for it. */
+  markNotFound(stationId: string, at: Date): Promise<void>;
   /** A station's observations, oldest first; optionally only from <= time < to. */
   observations(stationId: string, range?: TimeRange): Promise<ObservationRow[]>;
   /** The dates each station has observations for. Fast, unlike summary. */
