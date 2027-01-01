@@ -204,6 +204,21 @@ test("charts: stations come from the address, and can be added and removed", asy
   await page.getByText("3 of 4 stations").waitFor();
 });
 
+test("charts: a station that didn't fit takes the place of one that's removed", async (t) => {
+  const { page, db, goto } = await open(t, "/next/charts?stations=KSEA,KBFI,KOAK,KSFO,KAAA,KBBB,KCCC,KDDD,KEEE");
+  for (const id of ["KAAA", "KBBB", "KCCC", "KDDD", "KEEE"]) {
+    await db.upsertStation({ id, name: id, region: "CA", timeZone: null, elevationM: 0, latitude: 37, longitude: -122 });
+    await db.upsertObservations(id, observations(0, 0));
+  }
+  await goto();
+  const leftOut = page.getByText("KEEE left out: only 8 stations fit.");
+  await leftOut.waitFor();
+  await page.getByRole("button", { name: "Remove KBFI" }).click();
+  await page.getByRole("button", { name: "Remove KEEE" }).waitFor();
+  assert.equal(await page.locator(".chip").count(), 8);
+  assert.equal(await leftOut.count(), 0);
+});
+
 test("charts: pointing at one shows the nearest readings, and the arrow keys step through them", async (t) => {
   const { page, goto } = await open(t, "/next/charts?stations=KBFI,KOAK&range=1d");
   await goto();
@@ -217,6 +232,8 @@ test("charts: pointing at one shows the nearest readings, and the arrow keys ste
   await shown.getByText("101.0 °C").waitFor();
   assert.match((await chart.getAttribute("aria-valuetext"))!, /: KBFI 1\.0, KOAK 101\.0 °C$/);
   await chart.press("Escape");
+  assert.equal(await page.locator(".tooltip").count(), 0);
+  await chart.press("Alt+ArrowLeft"); // goes back a page, so it's not for the chart
   assert.equal(await page.locator(".tooltip").count(), 0);
 
   const box = (await chart.boundingBox())!;
@@ -265,6 +282,7 @@ test("charts: ranges and zooming change the charts and the table", async (t) => 
     await page.mouse.up();
     await page.getByText(/of [3-9] rows/).waitFor();
     assert.equal(await page.locator(".selected").count(), 0);
+    assert.equal(await page.locator(".crosshair").count(), 0, "it may have been out of view now");
   };
   await drag();
   await page.mouse.dblclick(box.x + 200, box.y + 60);
@@ -394,6 +412,27 @@ test("charts: on a phone, swiping up scrolls the page, and swiping sideways zoom
   await page.locator(".tooltip").waitFor();
   await page.evaluate(() => scrollBy(0, -40));
   await page.locator(".tooltip").waitFor({ state: "detached" });
+
+  // A tap on another chart moves it there.
+  for (const i of [1, 2, 1]) {
+    await page.getByRole("slider").nth(i).tap();
+    await page.waitForTimeout(100);
+    assert.equal(await page.getByRole("slider").nth(i).locator(".tooltip").count(), 1, `chart ${i}`);
+    assert.equal(await tooltips(), 1);
+  }
+
+  // A second finger, like for pinching, doesn't select the part between them.
+  const box = (await chart.boundingBox())!;
+  const fingers = (...xs: number[]) => xs.map((x, id) => ({ x: box.x + x, y: box.y + 100, id }));
+  const send = (type: "touchStart" | "touchMove" | "touchEnd", ...xs: number[]) =>
+    devtools.send("Input.dispatchTouchEvent", { type, touchPoints: fingers(...xs) });
+  await send("touchStart", 100);
+  await send("touchStart", 100, 220);
+  for (let x = 225; x <= 250; x += 5) await send("touchMove", 100, x);
+  assert.equal(await page.locator(".selected").count(), 0);
+  await send("touchEnd");
+  await page.waitForTimeout(100);
+  assert.equal(await reset.count(), 0);
 });
 
 test("charts: a taller bar doesn't hide a shorter one", async (t) => {

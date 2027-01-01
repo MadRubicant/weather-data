@@ -124,15 +124,16 @@
     return labels.some((l, i) => i > 0 && l.y - labels[i - 1]!.y < 12) ? [] : labels;
   }
 
+  /** Where the crosshair is, if that's in view. */
+  const time = $derived(hover.time !== null && hover.time >= from && hover.time <= to ? hover.time : null);
   const readings = $derived.by(() => {
-    const time = hover.time;
     if (time === null) return [];
     return series.map((s) => {
       const i = nearestIndex(s.t, time, MAX_DISTANCE);
       return { id: s.id, color: s.color, t: s.t[i] ?? 0, v: s.v[i] ?? null };
     });
   });
-  const active = $derived(hover.chart === title && hover.time !== null);
+  const active = $derived(hover.chart === title && time !== null);
   let tooltipWidth = $state(0);
   /** To the right of the crosshair at `x`, or to the left if it doesn't fit, or else wherever it does. */
   function tooltipLeft(x: number) {
@@ -141,9 +142,9 @@
   }
 
   const summary = $derived(
-    hover.time === null
+    time === null
       ? "Use the arrow keys to step through times"
-      : `${formatTime(hover.time, utc)}: ${readings.map((r) => `${r.id} ${format(r.v)}`).join(", ")} ${unit}`,
+      : `${formatTime(time, utc)}: ${readings.map((r) => `${r.id} ${format(r.v)}`).join(", ")} ${unit}`,
   );
 
   /** The time of the reading nearest `t` of those in view, from any station. */
@@ -183,8 +184,12 @@
   let touch: { x: number; y: number; time: number; moved: boolean } | null = null;
   const TOUCH_SLOP = 6; // pixels; browsers decide to scroll at about 10
 
+  let pressed: number | null = null; // the pointer that did, since a second finger has its own
+
   function press(e: PlotEvent) {
-    if (!e.isPrimary || e.button !== 0 || e.ctrlKey) return;
+    if (!e.isPrimary) return cancel();
+    if (e.button !== 0 || e.ctrlKey) return;
+    pressed = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId); // to follow it outside the chart
     const time = timeAt(e);
     if (e.pointerType === "touch") {
@@ -198,6 +203,7 @@
 
   function move(e: PlotEvent) {
     if (e.pointerType !== "touch") point(e);
+    else if (e.pointerId !== pressed) return;
     else if (touch) {
       const [dx, dy] = [Math.abs(e.clientX - touch.x), Math.abs(e.clientY - touch.y)];
       if (Math.max(dx, dy) < TOUCH_SLOP) return;
@@ -211,6 +217,8 @@
   }
 
   function release(e: PlotEvent) {
+    if (e.pointerId !== pressed) return;
+    pressed = null;
     if (touch && !touch.moved) {
       point(e);
       tapped = true;
@@ -219,7 +227,9 @@
     if (!drag) return;
     const [a, b] = [Math.min(drag.start, drag.end), Math.max(drag.start, drag.end)];
     drag = null;
-    if (b - a >= MIN_ZOOM && xOf(b) - xOf(a) >= MIN_DRAG) onzoom(a, b);
+    if (b - a < MIN_ZOOM || xOf(b) - xOf(a) < MIN_DRAG) return;
+    leave(); // what was pointed at is somewhere else now
+    onzoom(a, b);
   }
 
   /** Keeps the browser from scrolling, or going back a page, while a finger is selecting. */
@@ -232,8 +242,9 @@
     return () => plot.removeEventListener("touchmove", hold);
   }
 
-  /** The browser has taken over the touch, to scroll the page. */
+  /** Forgets the press, like when the browser takes over a touch to scroll the page. */
   function cancel() {
+    pressed = null;
     touch = null;
     drag = null;
     leave();
@@ -247,20 +258,21 @@
   function step(e: KeyboardEvent) {
     if (e.key === "Escape") return cancel();
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return; // the browser's, like going back
     e.preventDefault();
     hover.chart = title;
-    if (hover.time === null) {
+    if (time === null) {
       hover.time = snap(e.key === "ArrowLeft" ? to : from);
       return;
     }
     let next: number | null = null;
     for (const s of series) {
       const t =
-        e.key === "ArrowLeft" ? s.t[indexAt(s.t, hover.time) - 1] : s.t[indexAt(s.t, hover.time + 1)];
+        e.key === "ArrowLeft" ? s.t[indexAt(s.t, time) - 1] : s.t[indexAt(s.t, time + 1)];
       if (t === undefined || t < from || t > to) continue;
-      if (next === null || Math.abs(t - hover.time) < Math.abs(next - hover.time)) next = t;
+      if (next === null || Math.abs(t - time) < Math.abs(next - time)) next = t;
     }
-    hover.time = next ?? hover.time;
+    hover.time = next ?? time;
   }
 </script>
 
@@ -278,7 +290,7 @@
     aria-label="{title} chart"
     aria-valuemin={from}
     aria-valuemax={to}
-    aria-valuenow={hover.time ?? to}
+    aria-valuenow={time ?? to}
     aria-valuetext={summary}
     onpointerdown={press}
     onpointermove={move}
@@ -287,7 +299,7 @@
     ondblclick={onreset}
     {@attach holdTouches}
     onpointerleave={(e) => e.pointerType === "mouse" && leave()}
-    onblur={leave}
+    onblur={() => hover.chart === title && leave()}
     onkeydown={step}
   >
     {#if cardWidth > 0}
@@ -342,8 +354,8 @@
             {#each endLabels(context.yScale) as label (label.id)}
               <text class="end" x={width + 6} y={label.y + 4}>{label.id}</text>
             {/each}
-            {#if hover.time !== null}
-              <line class="crosshair" x1={xOf(hover.time)} x2={xOf(hover.time)} y1="0" y2={height} />
+            {#if time !== null}
+              <line class="crosshair" x1={xOf(time)} x2={xOf(time)} y1="0" y2={height} />
               {#each readings as r (r.id)}
                 {#if r.v !== null && r.t >= from && r.t <= to}
                   <circle class="reading" cx={xOf(r.t)} cy={context.yScale(r.v)} r="4" fill={r.color} />
@@ -354,9 +366,9 @@
         {/snippet}
       </Chart>
     {/if}
-    {#if active && hover.time !== null}
-      <div class="tooltip" bind:offsetWidth={tooltipWidth} style:left="{tooltipLeft(LEFT + xOf(hover.time))}px">
-        <div class="secondary">{formatTime(hover.time, utc)}</div>
+    {#if active && time !== null}
+      <div class="tooltip" bind:offsetWidth={tooltipWidth} style:left="{tooltipLeft(LEFT + xOf(time))}px">
+        <div class="secondary">{formatTime(time, utc)}</div>
         {#each readings as r (r.id)}
           <div class="reading-row">
             <span class="key" style:background={r.color}></span>
@@ -364,7 +376,7 @@
             <span class="secondary">{r.id}</span>
           </div>
         {/each}
-        {#if describe?.(hover.time)}<div class="secondary">{describe(hover.time)}</div>{/if}
+        {#if describe?.(time)}<div class="secondary">{describe(time)}</div>{/if}
       </div>
     {/if}
   </div>

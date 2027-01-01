@@ -57,7 +57,8 @@
     // A comma doesn't need escaping, and the address is easier to read without.
     return goto(`?${query.toString().replaceAll("%2C", ",")}`, { replace: true, reset: false });
   }
-  const choose = (ids: string[]) => change({ stations: ids.join(",") });
+  /** Those left out stay in the address, and take the place of any that are removed. */
+  const choose = (ids: string[]) => change({ stations: [...ids, ...tooMany].join(",") });
 
   // ---- Their data
 
