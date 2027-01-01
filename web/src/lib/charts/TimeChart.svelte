@@ -25,7 +25,8 @@
   import { Axis, Canvas, Chart, ChartClipPath, Spline, Svg } from "layerchart";
   import { formatTick, formatTime, HOUR } from "#lib/time.ts";
   import {
-    barPoints,
+    BAR_WIDTH,
+    barLayers,
     extent,
     indexAt,
     linePoints,
@@ -48,7 +49,10 @@
     format: (value: number | null) => string;
     /** More to say in the tooltip about a time. */
     describe?: (time: number) => string | null;
+    /** A part was selected by dragging over it. */
     onzoom: (from: number, to: number) => void;
+    /** It was double-clicked. */
+    onreset: () => void;
   }
   let {
     title,
@@ -63,6 +67,7 @@
     format,
     describe,
     onzoom,
+    onreset,
   }: Props = $props();
 
   // LayerChart remembers what color each style and class has, and doesn't forget them when dark
@@ -74,6 +79,7 @@
   const TOP = 8;
   const BOTTOM = 24;
   const MIN_ZOOM = HOUR;
+  const MIN_DRAG = 5; // pixels; less is a click
   // The crosshair shows each station's nearest reading, unless it's further away than this.
   const MAX_DISTANCE = 0.75 * HOUR;
 
@@ -84,12 +90,18 @@
   const width = $derived(Math.max(1, cardWidth - LEFT - right));
   const height = HEIGHT - TOP - BOTTOM;
 
-  const drawn = $derived(
-    series.map((s) => {
-      const points = (kind === "bars" ? barPoints : linePoints)(s, from, to, width);
-      return { ...s, points, lone: kind === "bars" ? [] : lonePoints(points) };
-    }),
-  );
+  const drawn = $derived.by(() => {
+    if (kind === "bars") {
+      return barLayers(series, from, to, width).map(({ depth, series: i, points }) => {
+        const { id, color } = series[i]!;
+        return { key: `${id} ${depth}`, color, points, lone: [] };
+      });
+    }
+    return series.map((s) => {
+      const points = linePoints(s, from, to, width);
+      return { key: s.id, color: s.color, points, lone: lonePoints(points) };
+    });
+  });
   const yDomain = $derived.by(() => {
     let [lo, hi] = extent(series, from, to) ?? [0, 1];
     if (fromZero) lo = Math.min(0, lo);
@@ -102,10 +114,8 @@
   const ends = $derived.by(() => {
     if (!nameEnds) return [];
     return series.flatMap((s) => {
-      for (let i = indexAt(s.t, to + 1) - 1; i >= 0 && s.t[i]! >= from; i--) {
-        if (s.v[i] !== null) return [{ id: s.id, v: s.v[i]! }];
-      }
-      return [];
+      const last = indexAt(s.t, to + 1) - 1;
+      return last >= 0 && s.t[last]! >= from ? [{ id: s.id, v: s.v[last]! }] : [];
     });
   });
   /** Nothing if any would overlap. */
@@ -136,21 +146,55 @@
       : `${formatTime(hover.time, utc)}: ${readings.map((r) => `${r.id} ${format(r.v)}`).join(", ")} ${unit}`,
   );
 
-  /** The observation time nearest `t`, from any station. */
+  /** The time of the reading nearest `t` of those in view, from any station. */
   function snap(t: number): number | null {
     let best: number | null = null;
     for (const s of series) {
-      const time = s.t[nearestIndex(s.t, t)];
-      if (time === undefined || time < from || time > to) continue;
+      const first = indexAt(s.t, from);
+      const last = indexAt(s.t, to + 1) - 1;
+      if (first > last) continue;
+      const time = s.t[Math.min(last, Math.max(first, nearestIndex(s.t, t)))]!;
       if (best === null || Math.abs(time - t) < Math.abs(best - t)) best = time;
     }
     return best;
   }
 
-  function point(e: PointerEvent & { currentTarget: HTMLElement }) {
+  // The part being selected, as two times in either order. LayerChart can do this as well, but it
+  // keeps touches from scrolling the page, and selects everything on a double click.
+  let drag = $state<{ start: number; end: number } | null>(null);
+
+  type PlotEvent = PointerEvent & { currentTarget: HTMLElement };
+
+  function timeAt(e: PlotEvent) {
     const x = e.clientX - e.currentTarget.getBoundingClientRect().left - LEFT;
-    hover.time = snap(from + (Math.min(width, Math.max(0, x)) / width) * (to - from));
+    return from + (Math.min(width, Math.max(0, x)) / width) * (to - from);
+  }
+
+  function point(e: PlotEvent) {
+    const time = timeAt(e);
+    hover.time = snap(time);
     hover.chart = title;
+    if (drag) drag.end = time;
+  }
+
+  function press(e: PlotEvent) {
+    point(e);
+    if (!e.isPrimary || e.button !== 0 || e.ctrlKey) return;
+    e.currentTarget.setPointerCapture(e.pointerId); // to follow it outside the chart
+    drag = { start: timeAt(e), end: timeAt(e) };
+  }
+
+  function release() {
+    if (!drag) return;
+    const [a, b] = [Math.min(drag.start, drag.end), Math.max(drag.start, drag.end)];
+    drag = null;
+    if (b - a >= MIN_ZOOM && xOf(b) - xOf(a) >= MIN_DRAG) onzoom(a, b);
+  }
+
+  /** The browser has taken over the touch, to scroll the page. */
+  function cancel() {
+    drag = null;
+    leave();
   }
 
   function leave() {
@@ -159,7 +203,7 @@
   }
 
   function step(e: KeyboardEvent) {
-    if (e.key === "Escape") return leave();
+    if (e.key === "Escape") return cancel();
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
     hover.chart = title;
@@ -176,11 +220,6 @@
     }
     hover.time = next ?? hover.time;
   }
-
-  function zoom(selected: [unknown, unknown]) {
-    const [a, b] = selected.map(Number) as [number, number];
-    if (b - a >= MIN_ZOOM) onzoom(a, b);
-  }
 </script>
 
 <section>
@@ -196,8 +235,11 @@
     aria-valuemax={to}
     aria-valuenow={hover.time ?? to}
     aria-valuetext={summary}
-    onpointerdowncapture={point}
+    onpointerdown={press}
     onpointermove={point}
+    onpointerup={release}
+    onpointercancel={cancel}
+    ondblclick={onreset}
     onpointerleave={(e) => e.pointerType === "mouse" && leave()}
     onblur={leave}
     onkeydown={step}
@@ -212,14 +254,6 @@
         {yDomain}
         yNice={4}
         padding={{ left: LEFT, right, top: TOP, bottom: BOTTOM }}
-        brush={{
-          axis: "x",
-          zoomOnBrush: false,
-          onBrushEnd: ({ brush }) => {
-            if (brush.x[0] != null && brush.x[1] != null) zoom([brush.x[0], brush.x[1]]);
-            brush.reset();
-          },
-        }}
       >
         {#snippet children({ context })}
           <Svg>
@@ -235,12 +269,12 @@
             <ChartClipPath>
               <!-- Without a fill, they're filled with black in dev: LayerChart only has the style
                 that prevents it in its SVG component, which isn't loaded then. -->
-              {#each drawn as s (s.id)}
+              {#each drawn as s (s.key)}
                 <Spline
                   data={s.points}
                   class={dark.current ? "dark" : "light"}
                   stroke={s.color}
-                  strokeWidth={2}
+                  strokeWidth={kind === "bars" ? BAR_WIDTH : 2}
                   fill="none"
                   defined={(p: Point) => p.v !== null}
                 />
@@ -248,7 +282,11 @@
             </ChartClipPath>
           </Canvas>
           <Svg>
-            {#each drawn as s (s.id)}
+            {#if drag}
+              {const x = $derived(xOf(Math.min(drag.start, drag.end)))}
+              <rect class="selected" {x} y="0" width={Math.abs(xOf(drag.end) - xOf(drag.start))} {height} />
+            {/if}
+            {#each drawn as s (s.key)}
               {#each s.lone as p (p.t)}
                 {#if p.t >= from && p.t <= to}
                   <circle cx={xOf(p.t)} cy={context.yScale(p.v)} r="3" fill={s.color} />
@@ -303,6 +341,8 @@
 
   .plot {
     position: relative;
+    touch-action: pan-y; /* swiping up and down still scrolls the page */
+    user-select: none;
     /* Names that LayerChart uses */
     --color-surface-content: var(--text-secondary);
     --color-surface-100: var(--surface);
@@ -321,6 +361,10 @@
 
   .plot :global(:is(.lc-axis-rule, .lc-axis-tick)) {
     stroke: var(--axis);
+  }
+
+  .selected {
+    fill: var(--hover);
   }
 
   .crosshair {

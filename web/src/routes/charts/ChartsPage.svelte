@@ -4,7 +4,7 @@
   import { page } from "$app/state";
   import type { Station } from "#lib/api.ts";
   import TimeChart, { type Hover } from "#lib/charts/TimeChart.svelte";
-  import { extent, nearestIndex } from "#lib/charts/points.ts";
+  import { extent, nearestIndex, presentReadings } from "#lib/charts/points.ts";
   import { formatValue, MEASUREMENTS, unitOf } from "#lib/measurements.ts";
   import { ObservationCache } from "#lib/observations.svelte.ts";
   import ObservationsTable from "#lib/ObservationsTable.svelte";
@@ -81,8 +81,7 @@
       const series = ready.map((s) => ({
         id: s.id,
         color: colors.get(s.id)!,
-        t: s.times,
-        v: s.columns[m.key].map((v) => (v === null ? null : unit.convert(v))),
+        ...presentReadings(s.times, s.columns[m.key], unit.convert),
       }));
       return { m, unit, series };
     }),
@@ -202,6 +201,7 @@
         format={(v) => formatValue(v, { ...unit, convert: (x) => x })}
         {describe}
         onzoom={(from, to) => (zoomed = { from, to })}
+        onreset={() => (zoomed = null)}
       />
     {/each}
   </div>

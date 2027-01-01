@@ -2,10 +2,25 @@
 
 import { HOUR } from "../time.ts";
 
-/** Readings of one thing, oldest first. `v[i]` was read at `t[i]`, and is null if it's missing. */
+/** Readings of one thing, oldest first. `v[i]` was read at `t[i]`. None are missing. */
 export interface Readings {
   t: number[];
-  v: (number | null)[];
+  v: number[];
+}
+
+/** Leaves out the missing values, so that whatever looks for a reading finds one. */
+export function presentReadings(
+  times: number[],
+  values: (number | null)[],
+  convert: (value: number) => number,
+): Readings {
+  const readings: Readings = { t: [], v: [] };
+  values.forEach((value, i) => {
+    if (value === null) return;
+    readings.t.push(times[i]!);
+    readings.v.push(convert(value));
+  });
+  return readings;
 }
 
 /** A point of a line. The line breaks where `v` is null. */
@@ -14,8 +29,8 @@ export interface Point {
   v: number | null;
 }
 
-// Many measurements, like gusts, are only reported every hour or so, with empty readings in
-// between. So a line connects readings up to this far apart, and a longer gap breaks it.
+// Many measurements, like gusts, are only reported every hour or so. So a line connects readings
+// up to this far apart, and a longer gap breaks it.
 const MAX_GAP = 1.5 * HOUR;
 
 /** The index of the first time that isn't before `x`. */
@@ -70,12 +85,7 @@ export function linePoints({ t, v }: Readings, from: number, to: number, width: 
     last = i;
   };
 
-  const start = indexAt(t, from);
-  let before = start - 1;
-  while (before >= 0 && v[before] === null) before--;
-  if (before >= 0) add(before);
-  for (let i = start; i < t.length; i++) {
-    if (v[i] === null) continue;
+  for (let i = Math.max(0, indexAt(t, from) - 1); i < t.length; i++) {
     add(i);
     if (t[i]! > to) break; // the one after the range
   }
@@ -91,20 +101,42 @@ export function lonePoints(line: Point[]): { t: number; v: number }[] {
   );
 }
 
-/** A bar for each reading above 0, as lines up from 0. Only the highest in each pixel. */
-export function barPoints({ t, v }: Readings, from: number, to: number, width: number): Point[] {
-  const highest = new Map<number, number>();
-  for (let i = indexAt(t, from); i < t.length && t[i]! <= to; i++) {
-    if (!(v[i]! > 0)) continue;
-    const pixel = Math.floor(((t[i]! - from) / (to - from)) * width);
-    const best = highest.get(pixel);
-    if (best === undefined || v[i]! > v[best]!) highest.set(pixel, i);
+/** How wide bars are, in pixels. */
+export const BAR_WIDTH = 2;
+
+/**
+ * Bars for readings above 0, as lines up from 0. Each station has one in each bar's width, for its
+ * highest reading there.
+ *
+ * Stations' bars are in the same places, so they're split into layers, where `series` is the index
+ * of the station. Drawn in order, the shorter bars end up in front of the taller ones.
+ */
+export function barLayers(all: Readings[], from: number, to: number, width: number) {
+  const perBar = ((to - from) / Math.max(1, width)) * BAR_WIDTH;
+  const places = new Map<number, Map<number, number>>(); // place -> series -> highest
+  all.forEach(({ t, v }, series) => {
+    for (let i = indexAt(t, from); i < t.length && t[i]! <= to; i++) {
+      if (!(v[i]! > 0)) continue;
+      const place = Math.floor((t[i]! - from) / perBar);
+      let bars = places.get(place);
+      if (!bars) places.set(place, (bars = new Map()));
+      bars.set(series, Math.max(bars.get(series) ?? 0, v[i]!));
+    }
+  });
+
+  const layers = new Map<string, { depth: number; series: number; points: Point[] }>();
+  for (const [place, bars] of places) {
+    const t = from + (place + 0.5) * perBar;
+    [...bars]
+      .sort(([, a], [, b]) => b - a)
+      .forEach(([series, v], depth) => {
+        const key = `${depth} ${series}`;
+        let layer = layers.get(key);
+        if (!layer) layers.set(key, (layer = { depth, series, points: [] }));
+        layer.points.push({ t, v: 0 }, { t, v }, { t, v: null });
+      });
   }
-  return [...highest.values()].flatMap((i) => [
-    { t: t[i]!, v: 0 },
-    { t: t[i]!, v: v[i]! },
-    { t: t[i]!, v: null },
-  ]);
+  return [...layers.values()].sort((a, b) => a.depth - b.depth || a.series - b.series);
 }
 
 /** The lowest and highest reading in the range, or null if there are none. */
@@ -113,8 +145,7 @@ export function extent(all: Readings[], from: number, to: number): [number, numb
   let hi = -Infinity;
   for (const { t, v } of all) {
     for (let i = indexAt(t, from); i < t.length && t[i]! <= to; i++) {
-      const value = v[i];
-      if (value == null) continue;
+      const value = v[i]!;
       if (value < lo) lo = value;
       if (value > hi) hi = value;
     }

@@ -63,7 +63,7 @@ const STATIONS = [
 ] as const;
 
 /** Three days of hourly observations, with a temperature of `base` plus the hours ago. */
-function observations(base: number): Observation[] {
+function observations(base: number, rain: number): Observation[] {
   const hour = Math.floor(Date.now() / HOUR) * HOUR;
   return Array.from({ length: 72 }, (_, ago) => ({
     timestamp: new Date(hour - ago * HOUR),
@@ -75,9 +75,9 @@ function observations(base: number): Observation[] {
     windSpeed: 10,
     windGust: null,
     barometricPressure: 101_325,
-    seaLevelPressure: null,
+    seaLevelPressure: ago % 2 ? null : 101_000, // often missing
     visibility: 16_000,
-    precipitationLastHour: 0.5,
+    precipitationLastHour: rain,
     precipitationLast3Hours: null,
     precipitationLast6Hours: null,
     windChill: null,
@@ -89,17 +89,19 @@ function observations(base: number): Observation[] {
 }
 
 /** Opens the built frontend, served by the real server with four stations. */
-async function open(t: TestContext, path: string, { width = 1280, height = 800, expectErrors = false } = {}) {
+async function open(t: TestContext, path: string, { width = 1280, height = 800, touch = false, expectErrors = false } = {}) {
   const db = new SqliteDb(":memory:", new RawArchive(mkdtempSync(join(scratch, "raw-"))));
   for (const [i, [id, name, region]] of STATIONS.entries()) {
     await db.upsertStation({ id, name, region, timeZone: null, elevationM: 0, latitude: 37.6, longitude: -122.4 });
-    await db.upsertObservations(id, observations(i * 100));
+    await db.upsertObservations(id, observations(i * 100, 4 - i));
   }
   const server = serve({ fetch: createApp(db).fetch, port: 0, hostname: "127.0.0.1" });
   await new Promise((resolve) => server.once("listening", resolve));
   const page = await browser.newPage({
     baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     viewport: { width, height },
+    hasTouch: touch,
+    isMobile: touch,
   });
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
@@ -223,6 +225,16 @@ test("charts: pointing at one shows the nearest readings, and the arrow keys ste
   const crosshairs = await page.locator(".crosshair").count();
   assert.ok(crosshairs > 1 && crosshairs === (await page.getByRole("slider").count()), "one on every chart");
 
+  // Where a reading is missing, it's the nearest one that isn't.
+  const pressureChart = page.getByRole("slider", { name: "Sea-level pressure chart" });
+  await pressureChart.scrollIntoViewIfNeeded();
+  const pressure = (await pressureChart.boundingBox())!;
+  for (let x = 60; x < pressure.width - 60; x += 15) {
+    await page.mouse.move(pressure.x + x, pressure.y + 60);
+    await pressureChart.locator(".tooltip").waitFor();
+    assert.deepEqual(await shown.allTextContents(), ["1,010.0 hPa", "1,010.0 hPa"], `at ${x}`);
+  }
+
   // Charts without any readings are left out.
   await page.getByText("No readings in this range for: Dew point, Wind gust").waitFor();
 });
@@ -243,6 +255,21 @@ test("charts: ranges and zooming change the charts and the table", async (t) => 
   await page.getByText(/of [3-9] rows/).waitFor();
   await page.getByRole("button", { name: "Reset zoom" }).click();
   await page.getByText(/of 2[45] rows/).waitFor();
+
+  // A double click resets the zoom too, and dragging works after it.
+  const drag = async () => {
+    await page.mouse.move(box.x + 250, box.y + 60);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 150, box.y + 70, { steps: 5 });
+    assert.equal(await page.locator(".selected").count(), 1);
+    await page.mouse.up();
+    await page.getByText(/of [3-9] rows/).waitFor();
+    assert.equal(await page.locator(".selected").count(), 0);
+  };
+  await drag();
+  await page.mouse.dblclick(box.x + 200, box.y + 60);
+  await page.getByText(/of 2[45] rows/).waitFor();
+  await drag();
 });
 
 test("charts: units and time zone apply everywhere, and are remembered", async (t) => {
@@ -320,4 +347,56 @@ test("charts: the lines are drawn, and change color with dark mode", async (t) =
   await becomes("37,125,224"); // --series-1 in theme.css
   await page.emulateMedia({ colorScheme: "dark" });
   await becomes("51,140,237");
+});
+
+test("charts: on a phone, swiping up scrolls the page, and swiping sideways zooms", async (t) => {
+  const { page, goto } = await open(t, "/next/charts?stations=KSEA", { width: 360, height: 740, touch: true });
+  await goto();
+  const chart = page.getByRole("slider").nth(1);
+  await chart.scrollIntoViewIfNeeded();
+  // Real touches, which the browser may turn into scrolling.
+  const devtools = await page.context().newCDPSession(page);
+  const swipe = async (dx: number, dy: number) => {
+    const box = (await chart.boundingBox())!;
+    const [x, y] = [box.x + 120, box.y + 100];
+    await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (let i = 1; i <= 10; i++) {
+      const touchPoints = [{ x: x + (dx * i) / 10, y: y + (dy * i) / 10 }];
+      await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints });
+      await page.waitForTimeout(16);
+    }
+    await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await page.waitForTimeout(100);
+  };
+  const reset = page.getByRole("button", { name: "Reset zoom" });
+  const scrolled = () => page.evaluate(() => scrollY);
+
+  const before = await scrolled();
+  await swipe(15, -150); // a thumb rarely goes straight up
+  assert.ok((await scrolled()) > before + 50, "the page scrolled");
+  assert.equal(await reset.count(), 0);
+  assert.equal(await page.locator(".selected").count(), 0);
+
+  await chart.scrollIntoViewIfNeeded();
+  await swipe(100, 3);
+  await reset.waitFor();
+});
+
+test("charts: a taller bar doesn't hide a shorter one", async (t) => {
+  // KSEA's bars are 2 mm and KOAK's are 3 mm, at the same times, whichever is chosen first.
+  const { page } = await open(t, "/next/charts");
+  for (const stations of ["KSEA,KOAK", "KOAK,KSEA"]) {
+    await page.goto(`/next/charts?stations=${stations}`);
+    const bars = page.getByRole("slider", { name: "Precipitation, last hour chart" }).locator("canvas").first();
+    await bars.waitFor();
+    const colors = () =>
+      bars.evaluate((canvas: HTMLCanvasElement) => {
+        const { data } = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+        const found = new Set<string>();
+        for (let i = 0; i < data.length; i += 4) if (data[i + 3]! > 200) found.add(data.slice(i, i + 3).join());
+        return ["37,125,224", "244,114,48"].filter((c) => found.has(c)).length;
+      });
+    for (let i = 0; i < 50 && (await colors()) < 2; i++) await page.waitForTimeout(50);
+    assert.equal(await colors(), 2, stations);
+  }
 });
