@@ -9,9 +9,13 @@
   },
   "scripts": {
     "weather": "node src/main.ts",
-    "dev": "node --watch src/main.ts serve",
-    "check": "tsc",
-    "test": "node --test"
+    "dev": "pnpm run \"/^dev:/\"",
+    "dev:api": "node --watch src/main.ts serve",
+    "dev:web": "pnpm --filter ./web dev",
+    "build": "pnpm --filter ./web build",
+    "check": "tsc && pnpm --filter ./web check",
+    "test": "pnpm build && node --test \"src/**/*.test.ts\"",
+    "setup:browser": "playwright install --with-deps --only-shell chromium"
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",
@@ -25,6 +29,7 @@
     "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
+    "playwright": "^1.66.1",
     "typescript": "^7.1.2"
   }
 }

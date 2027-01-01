@@ -35,7 +35,8 @@ trap 'ssh "${ssh_opts[@]}" -O exit "$DEPLOY_HOST" 2>/dev/null || true; rm -rf "$
 remote() { ssh "${ssh_opts[@]}" "$DEPLOY_HOST" "$@"; }
 upload() { rsync -az -e "ssh ${ssh_opts[*]}" "$@"; }
 
-step "Checking the code"
+step "Building and checking the code"
+pnpm install --frozen-lockfile >"$tmp/install.log" 2>&1 || { cat "$tmp/install.log"; exit 1; }
 pnpm --silent check
 pnpm --silent test >"$tmp/test.log" 2>&1 || { cat "$tmp/test.log"; exit 1; }
 
@@ -43,9 +44,12 @@ step "Uploading $(git describe --always --dirty) to $DEPLOY_HOST"
 remote 'for c in curl rsync systemctl; do
           command -v $c >/dev/null || { echo "error: the server needs $c installed" >&2; exit 1; }
         done
-        mkdir -p weather-data/app weather-data/data'
+        mkdir -p weather-data/app/web weather-data/data'
 upload --delete --exclude node_modules --exclude '*.test.ts' \
-  src deploy/weather-data.service package.json pnpm-lock.yaml "$DEPLOY_HOST:weather-data/app/"
+  src deploy/weather-data.service package.json pnpm-lock.yaml pnpm-workspace.yaml \
+  "$DEPLOY_HOST:weather-data/app/"
+# The tests built it. The server only needs the result, so none of web/'s packages are installed there.
+upload --delete web/build web/package.json "$DEPLOY_HOST:weather-data/app/web/"
 remote 'umask 077; cat > weather-data/.env' <<EOF
 DATABASE_URL="$DATABASE_URL"
 PORT=$PORT

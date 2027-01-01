@@ -2,6 +2,7 @@
 
 import { readFile } from "node:fs/promises";
 import { Hono } from "hono";
+import { frontend } from "./frontend.ts";
 import { weatherApi } from "./api/weather.ts";
 import type { Db } from "./db/index.ts";
 import { isMissing, selectedStations, type Selection } from "./stations.ts";
@@ -18,6 +19,8 @@ export function createApp(db: Db, selection: Selection = { regions: [], stations
     c.header("Cache-Control", "no-cache");
     return c.html(await readFile(PAGE, "utf8"));
   });
+
+  app.route("/next", frontend());
 
   app.route("/api/weather", weatherApi(db));
 

@@ -8,11 +8,12 @@ power data can go in the same database and join on time.
 
 ## Setup
 
-Needs Node 24 or newer, which runs the TypeScript directly (there's no build step),
-and [pnpm](https://pnpm.io).
+Needs Node 24 or newer and [pnpm](https://pnpm.io). Node runs the server's TypeScript
+directly; only the frontend has a build step.
 
 ```sh
 pnpm install
+pnpm setup:browser     # a browser for the tests; asks for sudo to install its system libraries
 cp .env.example .env   # then fill it in
 ```
 
@@ -49,11 +50,13 @@ sense at all, or are dated in the future, are logged and only kept as raw payloa
 
 ## API
 
-`pnpm dev` runs the web server on <http://localhost:3000>, restarting when the code changes.
+`pnpm dev` runs the web server on <http://localhost:3000>, restarting when the code changes,
+and the new frontend on <http://localhost:5173/next>, updating as you edit it.
 
 | Route | Returns |
 |---|---|
 | `GET /` | the dashboard: the last 7 days, for up to 8 stations. `/?stations=KSEA,KBFI` opens those |
+| `GET /next` | the new frontend, as of the last `pnpm build`. It will replace the dashboard |
 | `GET /api/weather/stations` | every station we have, and the dates each has data for |
 | `GET /api/weather/observations?station=KSEA&from=2026-12-01&to=2026-12-29` | one station's observations |
 | `GET /healthz` | whether the server can reach its database, how many stations are overdue for a fetch, and how many NWS doesn't have |
@@ -121,8 +124,8 @@ cp deploy/deploy.env.example deploy/deploy.env   # then fill it in
 deploy/deploy.sh
 ```
 
-Copies the code to `~/weather-data` on the server over SSH, installs a private copy of
-Node there, and runs `serve` as a systemd service, which starts on boot and restarts if it
+Builds the frontend, runs the checks and tests, copies the code to `~/weather-data` on the
+server over SSH, installs a private copy of Node there, and runs `serve` as a systemd service, which starts on boot and restarts if it
 crashes. It's safe to re-run after any change, and never replaces the server's database.
 
 ### Setting up a new server
@@ -158,13 +161,18 @@ ssh -t <host> psql weather               # query the database
 ## Development
 
 ```sh
+pnpm dev     # the server and the new frontend, both updating as you edit
 pnpm check   # type-check
-pnpm test
+pnpm build   # build the frontend into web/build, which the server serves
+pnpm test    # builds first, since some tests use the frontend in a browser
 ```
 
 - `src/nws.ts`: API client; responses are validated with zod.
 - `src/db/`: storage, with one file per database behind a shared interface.
-- `src/web/index.html`: the dashboard, which loads its data from the API.
+- `web/`: the new frontend, in SvelteKit. Each page is a folder in `web/src/routes/`, and
+  `web/src/theme.css` has every color and size.
+- `src/frontend.ts`: serves the built frontend.
+- `src/web/index.html`: the old dashboard, until the new one replaces it.
 - `src/ingest.ts`: fetching, and keeping the data fresh.
 - `src/raw.ts`: the raw payload files.
 - `src/stations.ts`: which stations there are, and which to fetch.
