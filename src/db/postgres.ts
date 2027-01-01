@@ -92,7 +92,13 @@ interface Queryable {
   query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
 }
 export interface PgPool extends Queryable {
-  connect(): Promise<Queryable & { release(discard?: boolean): void }>;
+  connect(): Promise<
+    Queryable & {
+      release(discard?: boolean): void;
+      on(event: "error", listener: (e: Error) => void): unknown;
+      off(event: "error", listener: (e: Error) => void): unknown;
+    }
+  >;
   end(): Promise<void>;
 }
 
@@ -143,6 +149,10 @@ export class PostgresDb implements Db {
   async #transaction(fn: (client: Queryable) => Promise<void>) {
     const client = await this.#pool.connect();
     let broken = false;
+    // Losing the connection makes the query in progress fail, which is handled below. It's also
+    // emitted as an event, and if nothing listened to that, it would crash the process.
+    const onError = () => (broken = true);
+    client.on("error", onError);
     try {
       await client.query("BEGIN");
       await fn(client);
@@ -152,6 +162,7 @@ export class PostgresDb implements Db {
       await client.query("ROLLBACK").catch(() => (broken = true));
       throw e;
     } finally {
+      if (!broken) client.off("error", onError); // a broken one may have more to say
       client.release(broken);
     }
   }

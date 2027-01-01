@@ -12,8 +12,9 @@ import {
   closeSync, createReadStream, createWriteStream, existsSync, fstatSync, fsyncSync,
   mkdirSync, openSync, readFileSync, readSync, writeSync,
 } from "node:fs";
-import { copyFile, open, readdir, rename, unlink } from "node:fs/promises";
+import { copyFile, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip, gunzipSync } from "node:zlib";
 
@@ -77,28 +78,34 @@ export class RawArchive {
     });
   }
 
-  /** Compresses the files of days that are over. */
+  /** Compresses the files of days that are over. One that fails is logged, and retried next time. */
   async compressFinished(now = new Date()) {
     if (!existsSync(this.#dir)) return;
     // Wait an hour past midnight, in case another process is still writing to yesterday's file.
     const today = utcDay(new Date(now.getTime() - HOUR));
     for (const name of (await readdir(this.#dir)).sort()) {
       const day = /^(\d{4}-\d\d-\d\d)\.jsonl$/.exec(name)?.[1];
-      if (day && day < today) await this.#compress(join(this.#dir, name));
+      if (!day || day >= today) continue;
+      const plain = join(this.#dir, name), tmp = `${plain}.gz.tmp`;
+      try {
+        await this.#compress(plain, tmp);
+      } catch (e) {
+        console.error(`could not compress ${plain}: ${e instanceof Error ? e.message : e}`);
+        await rm(tmp, { force: true }).catch(() => {});
+      }
     }
   }
 
-  async #compress(plain: string) {
-    const gz = `${plain}.gz`, tmp = `${gz}.tmp`;
+  async #compress(plain: string, tmp: string) {
+    const gz = `${plain}.gz`;
     // Usually there's no .gz yet. If there is, add to it: gzip files can simply be joined.
     const hadGz = existsSync(gz);
     if (hadGz) await copyFile(gz, tmp);
     await pipeline(createReadStream(plain), createGzip(), createWriteStream(tmp, { flags: hadGz ? "a" : "w" }));
 
     // Only delete the original once the compressed copy is known to be good, and on disk.
-    const gunzip = (path: string) => createReadStream(path).pipe(createGunzip());
-    const expected = await digest(...(hadGz ? [gunzip(gz)] : []), createReadStream(plain));
-    if ((await digest(gunzip(tmp))) !== expected) throw new Error(`${tmp} doesn't match ${plain}`);
+    const expected = await digest(...(hadGz ? [gz] : []), plain);
+    if ((await digest(tmp)) !== expected) throw new Error(`${tmp} doesn't match ${plain}`);
     const file = await open(tmp, "r+");
     await file.sync();
     await file.close();
@@ -108,8 +115,15 @@ export class RawArchive {
   }
 }
 
-async function digest(...streams: AsyncIterable<Buffer>[]): Promise<string> {
+/** Hashes the files' contents, one after another, unzipping the compressed ones. */
+async function digest(...paths: string[]): Promise<string> {
   const hash = createHash("sha256");
-  for (const stream of streams) for await (const chunk of stream) hash.update(chunk);
+  for (const path of paths) {
+    // pipeline closes the file whatever goes wrong, unlike pipe().
+    const unzip = path.endsWith(".jsonl") ? new PassThrough() : createGunzip();
+    await pipeline(createReadStream(path), unzip, async (chunks: AsyncIterable<Buffer>) => {
+      for await (const chunk of chunks) hash.update(chunk);
+    });
+  }
   return hash.digest("hex");
 }

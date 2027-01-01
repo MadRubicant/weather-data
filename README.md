@@ -43,7 +43,8 @@ newest stored observation, with 3 hours of overlap so revised readings get repla
 serves about the **last 7 days**, so anything older than that when we start is out of reach.
 
 Each measurement is stored in one unit, and has always arrived in it. If one ever arrives in
-another, it's left empty and logged; the raw payload still has it.
+another, it's left empty and logged; the raw payload still has it. Readings that don't make
+sense at all, or are dated in the future, are logged and only kept as raw payloads.
 
 ## API
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { MEASUREMENTS, MEASUREMENT_COLUMNS, describeDb, openDb, type Db } from "./db/index.ts";
 import { MIGRATIONS as POSTGRES_MIGRATIONS, PostgresDb, type PgPool } from "./db/postgres.ts";
 import { MIGRATIONS as SQLITE_MIGRATIONS, SqliteDb } from "./db/sqlite.ts";
-import { keepFresh } from "./ingest.ts";
+import { fetchStation, keepFresh } from "./ingest.ts";
 import { NwsClient, type Observation, type Station } from "./nws.ts";
 import { RawArchive, rawHash } from "./raw.ts";
 import { createApp } from "./server.ts";
@@ -50,7 +51,7 @@ test("follows pages and stops at the requested start time", async (t) => {
       }),
     );
   });
-  const obs = await client.observationsSince("KSEA", new Date("2026-12-01T00:00:00Z"));
+  const { observations: obs } = await client.observationsSince("KSEA", new Date("2026-12-01T00:00:00Z"));
   assert.deepEqual(obs.map((o) => o.timestamp.getUTCHours()), [3, 2, 1]);
   assert.equal(requests, 2);
 });
@@ -80,7 +81,7 @@ test("rejects a response with the wrong shape", async (t) => {
 function pglitePool(lite = new PGlite()): PgPool {
   const query = async (sql: string, params?: unknown[]) =>
     params ? lite.query(sql, params) : ((await lite.exec(sql)).at(-1) ?? { rows: [] });
-  return { query, connect: async () => ({ query, release() {} }), end: async () => {} };
+  return { query, connect: async () => ({ query, release() {}, on() {}, off() {} }), end: async () => {} };
 }
 
 const backends: Record<string, (archive?: RawArchive) => Promise<Db>> = {
@@ -240,6 +241,22 @@ test("archive files are compressed once their day is over, and stay readable", a
   await archive.compressFinished(day2);
   assert.deepEqual(files(), ["2026-12-01.jsonl.gz", "2026-12-02.jsonl"]);
   assert.deepEqual(archive.readDay(day1), [{ n: 1 }, { n: 2 }, { n: 4 }]);
+});
+
+test("a file that can't be compressed doesn't hold up the others, or leave files open", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const errors = t.mock.method(console, "error", () => {});
+  const dir = tempDir(), archive = new RawArchive(dir), files = () => readdirSync(join(dir, "nws")).sort();
+  const openFiles = () => readdirSync("/proc/self/fd").length;
+  archive.append([{ n: 1 }], new Date("2026-12-01T12:00:00Z"));
+  writeFileSync(join(dir, "nws/2026-12-01.jsonl.gz"), "not gzip");
+  archive.append([{ n: 2 }], new Date("2026-12-02T12:00:00Z"));
+  const before = openFiles();
+  for (let i = 0; i < 5; i++) await archive.compressFinished(new Date("2026-12-03T12:00:00Z"));
+  assert.deepEqual(files(), ["2026-12-01.jsonl", "2026-12-01.jsonl.gz", "2026-12-02.jsonl.gz"]); // nothing lost
+  assert.equal(errors.mock.callCount(), 5);
+  assert.match(String(errors.mock.calls[0]!.arguments[0]), /could not compress .*2026-12-01/);
+  assert.ok(openFiles() <= before);
 });
 
 test("a line cut short by a crash doesn't damage the ones after it", () => {
@@ -524,9 +541,20 @@ test("reads the station list", async (t) => {
     station("KTAF", "US", "CA", ["TAF"]),
     station(null, "US", "CA"),
   ];
-  const { baseUrl } = await fakeNws(t, (_req, res) => res.end(gzipSync(JSON.stringify(list))));
-  const stations = await downloadStationList("test", baseUrl);
-  assert.deepEqual(stations.map((s) => [s.id, s.region]), [["KSFO", "CA"], ["TJSJ", "PR"], ["PMDY", "UM"]]);
+  const expected = [["KSFO", "CA"], ["TJSJ", "PR"], ["PMDY", "UM"]];
+  let body: unknown[] = list;
+  const { baseUrl } = await fakeNws(t, (_req, res) => res.end(gzipSync(JSON.stringify(body))));
+  const read = async () => (await downloadStationList("test", baseUrl)).map((s) => [s.id, s.region]);
+  assert.deepEqual(await read(), expected);
+
+  // A few bad entries are skipped; many mean that the format has changed.
+  const warn = t.mock.method(console, "warn", () => {});
+  const foreign = Array.from({ length: 200 }, () => station("EGLL", "GB", ""));
+  body = [{ icaoId: "LFPG", siteType: null }, "nonsense", ...list, ...foreign];
+  assert.deepEqual(await read(), expected);
+  assert.match(String(warn.mock.calls[0]!.arguments[0]), /skipped 2 unreadable/);
+  body = [...list, ...list.map((s) => ({ ...s, siteType: "METAR" }))];
+  await assert.rejects(read(), /can't read 6 of 12/);
 });
 
 test("a measurement in an unexpected unit is dropped and logged, and the rest is kept", async (t) => {
@@ -541,7 +569,7 @@ test("a measurement in an unexpected unit is dropped and logged, and the rest is
       cloudLayers: [{ amount: "FEW", base: { unitCode: "wmoUnit:ft", value: 900 } }],
     });
   const { client } = await fakeNws(t, (_req, res) => res.end(JSON.stringify({ features: [reading(2), reading(1)] })));
-  const [o] = await client.observationsSince("KSEA", new Date("2026-12-01T00:00:00Z"));
+  const { observations: [o] } = await client.observationsSince("KSEA", new Date("2026-12-01T00:00:00Z"));
   assert.deepEqual([o!.windSpeed, o!.temperature, o!.visibility], [null, 8, null]);
   assert.deepEqual(o!.cloudLayers, [{ amount: "FEW", base_m: null }]);
   assert.deepEqual((o!.raw as { windSpeed: unknown }).windSpeed, wind); // so it can be recovered
@@ -550,6 +578,71 @@ test("a measurement in an unexpected unit is dropped and logged, and the rest is
     "warning: KSEA: ignored 2 readings of visibility in no unit instead of wmoUnit:m",
     "warning: KSEA: ignored 2 readings of cloud base in wmoUnit:ft instead of wmoUnit:m",
   ]);
+});
+
+test("readings that don't make sense are skipped, logged once and archived, and the rest stored", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const ago = (hours: number) => `${new Date(Date.now() - hours * 3_600_000).toISOString().slice(0, 19)}Z`;
+  const good = feature(ago(1)), older = feature(ago(3));
+  const bad = [
+    feature(ago(2), { cloudLayers: [{ amount: null }] }),
+    feature(ago(-120)), // five days ahead
+    { properties: { temperature: { unitCode: "wmoUnit:degC", value: 1 } } }, // no time
+  ];
+  let features = [bad[1]!, good, bad[0]!, bad[2]!, older];
+  const urls: string[] = [];
+  const { client } = await fakeNws(t, (req, res) => {
+    urls.push(req.url!);
+    res.end(JSON.stringify({ features }));
+  });
+  const archive = new RawArchive(tempDir()), db = memoryDb(archive);
+  await db.upsertStation(KSEA);
+  assert.equal(await fetchStation(db, client, archive, "KSEA"), 2);
+  assert.equal(await fetchStation(db, client, archive, "KSEA"), 0);
+
+  // The second fetch starts from the newest good reading, not the one in the future.
+  const start = Date.parse(new URL(urls[1]!, "http://x").searchParams.get("start")!);
+  assert.ok(Math.abs(start - Date.parse(ago(4))) < 5000);
+  const lines = warn.mock.calls.map((c) => String(c.arguments[0]));
+  assert.equal(lines.length, 3);
+  assert.match(lines[0]!, /KSEA: skipped the reading at .*in the future/);
+  assert.match(lines[1]!, /cloudLayers.0.amount/);
+  assert.match(lines[2]!, /an unknown time: timestamp/);
+  const saved = archive.readDay(new Date());
+  assert.equal(saved.length, 5);
+  for (const b of bad) assert.ok(saved.some((p) => rawHash(p) === rawHash(b.properties)));
+
+  // If nothing makes sense, that's a failure, every time.
+  features = bad;
+  for (let i = 0; i < 2; i++) await assert.rejects(fetchStation(db, client, archive, "KSEA"), /none of its 3 readings/);
+});
+
+test("postgres: losing the connection during a transaction is an error, not a crash", async () => {
+  const lite = pglitePool(), released: unknown[] = [];
+  let failing = false;
+  const pool: PgPool = {
+    ...lite,
+    async connect() {
+      const events = new EventEmitter(), client = await lite.connect();
+      return Object.assign(events, {
+        release: (discard?: boolean) => void released.push(discard),
+        query: async (sql: string, params?: unknown[]) => {
+          if (!failing || !sql.includes("UPDATE stations")) return client.query(sql, params);
+          events.emit("error", new Error("Connection terminated")); // throws if nobody is listening
+          await client.query("ROLLBACK");
+          throw new Error("Connection terminated unexpectedly");
+        },
+      });
+    },
+  };
+  const db = await PostgresDb.fromPool(pool, new RawArchive(tempDir()));
+  await db.upsertStation(KSEA);
+  failing = true;
+  await assert.rejects(db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z")]), /terminated unexpectedly/);
+  assert.equal(released.at(-1), true); // not reused
+  failing = false;
+  assert.equal(await db.upsertObservations("KSEA", [observation("2026-12-01T00:00:00Z")]), 1);
+  assert.equal(released.at(-1), false);
 });
 
 test("requests are spaced out", async (t) => {

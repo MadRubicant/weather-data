@@ -54,8 +54,8 @@ export function parseRegions(text: string): string[] {
 const listedStation = z.object({
   icaoId: z.string().nullish(),
   site: z.string().nullish(),
-  lat: z.number(),
-  lon: z.number(),
+  lat: z.number().nullish(),
+  lon: z.number().nullish(),
   elev: z.number().nullish(),
   state: z.string().nullish(),
   country: z.string().nullish(),
@@ -66,7 +66,16 @@ const listedStation = z.object({
 export async function downloadStationList(userAgent: string, url = STATION_LIST_URL): Promise<Station[]> {
   const res = await fetch(url, { headers: { "User-Agent": userAgent }, signal: AbortSignal.timeout(60_000) });
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-  const list = z.array(listedStation).parse(JSON.parse(gunzipSync(await res.arrayBuffer()).toString()));
+  const entries = z.array(z.unknown()).parse(JSON.parse(gunzipSync(await res.arrayBuffer()).toString()));
+  const list = entries.flatMap((entry) => {
+    const { success, data } = listedStation.safeParse(entry);
+    return success ? [data] : [];
+  });
+  // A few odd entries are left out. If there are many, the format has probably changed, and
+  // going on would look like our stations had left the list.
+  const bad = entries.length - list.length;
+  if (bad > entries.length / 100) throw new Error(`${url}: can't read ${bad} of ${entries.length} stations`);
+  if (bad > 0) console.warn(`warning: skipped ${bad} unreadable entries in the station list`);
   return list.flatMap((s) => {
     const region = s.country === "US" ? s.state : TERRITORIES.find((t) => t === s.country);
     if (!s.icaoId || !region || !s.siteType.includes("METAR")) return [];
@@ -76,8 +85,8 @@ export async function downloadStationList(userAgent: string, url = STATION_LIST_
       region,
       timeZone: null,
       elevationM: s.elev ?? null,
-      longitude: s.lon,
-      latitude: s.lat,
+      longitude: s.lon ?? null,
+      latitude: s.lat ?? null,
     };
   });
 }

@@ -80,7 +80,7 @@ program
       for (const id of ids) {
         const s = await nws.station(id.toUpperCase());
         await db.upsertStation(s);
-        console.log(`${s.id} (${s.name}): ${await fetchStation(db, nws, s.id, backfillDays)} new or revised observations`);
+        console.log(`${s.id} (${s.name}): ${await fetchStation(db, nws, archive(), s.id, backfillDays)} new or revised observations`);
       }
     }),
   );

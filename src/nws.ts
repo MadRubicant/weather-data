@@ -6,6 +6,7 @@
 
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { rawHash } from "./raw.ts";
 
 export const DEFAULT_BASE_URL = "https://api.weather.gov";
 
@@ -95,7 +96,22 @@ export type Observation = z.output<typeof observation> & { raw: unknown };
 
 export const parseObservation = (raw: unknown): Observation => ({ ...observation.parse(raw), raw });
 
-/** Names the measurements that parseObservation dropped because of their unit, for the log. */
+/** How far ahead of our clock a reading can be. Later than that, its date must be wrong. */
+const MAX_AHEAD_MS = 3_600_000;
+
+/** Parses a payload, or says when it's from and what's wrong with it. */
+function readObservation(raw: unknown): { obs: Observation; problem?: never } | { obs?: never; problem: string } {
+  const when = String((raw as { timestamp?: unknown } | null)?.timestamp ?? "an unknown time");
+  const { success, data, error } = observation.safeParse(raw);
+  if (!success) {
+    return { problem: `${when}: ${error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}` };
+  }
+  // Each fetch starts from the newest reading we have, so storing this would stop the station.
+  if (data.timestamp.getTime() > Date.now() + MAX_AHEAD_MS) return { problem: `${when}: it's in the future` };
+  return { obs: { ...data, raw } };
+}
+
+/** Names the measurements that parsing dropped because of their unit, for the log. */
 function unexpectedUnits(raw: unknown): string[] {
   const fields = raw as Record<string, unknown> & { cloudLayers?: { base?: unknown }[] | null };
   const found = [
@@ -126,6 +142,8 @@ export class NwsClient {
   readonly #retryBaseMs: number;
   readonly #minGapMs: number;
   #nextRequestAt = 0;
+  /** Hashes of the bad readings we've already reported. */
+  readonly #reported = new Set<string>();
 
   constructor(opts: { baseUrl: string; userAgent: string; retryBaseMs?: number; minGapMs?: number }) {
     this.#baseUrl = opts.baseUrl.replace(/\/+$/, "");
@@ -193,10 +211,15 @@ export class NwsClient {
   /**
    * All observations for a station at or after `since`, newest first.
    * NWS only keeps roughly the last 7 days here, so run this regularly.
+   *
+   * Ones we can't make sense of are logged and left out, and their payloads returned in
+   * `skipped`. They're served again until they're too old, but only reported the first time.
    */
-  async observationsSince(stationId: string, since: Date): Promise<Observation[]> {
-    const out: Observation[] = [];
+  async observationsSince(stationId: string, since: Date) {
+    const observations: Observation[] = [];
+    const skipped: unknown[] = [];
     const dropped = new Map<string, number>();
+    let bad = 0;
     let url: string | null | undefined =
       `/stations/${encodeURIComponent(stationId)}/observations?start=${isoSeconds(since)}`;
     while (url) {
@@ -205,16 +228,24 @@ export class NwsClient {
       // The "next" cursor drops our start time, so stop once a page goes past it.
       let reachedEnd = false;
       for (const { properties: raw } of page.features) {
-        const obs = parseObservation(raw);
-        if (obs.timestamp < since) reachedEnd = true;
-        else {
-          out.push(obs);
+        const { obs, problem } = readObservation(raw);
+        if (!obs) {
+          bad++;
+          const hash = rawHash(raw);
+          if (this.#reported.has(hash)) continue;
+          this.#reported.add(hash);
+          skipped.push(raw);
+          console.warn(`warning: ${stationId}: skipped the reading at ${problem}`);
+        } else if (obs.timestamp < since) {
+          reachedEnd = true;
+        } else {
+          observations.push(obs);
           for (const what of unexpectedUnits(raw)) dropped.set(what, (dropped.get(what) ?? 0) + 1);
         }
       }
       url = reachedEnd ? null : page.pagination?.next;
     }
     for (const [what, n] of dropped) console.warn(`warning: ${stationId}: ignored ${n} readings of ${what}`);
-    return out;
+    return { observations, skipped, bad };
   }
 }

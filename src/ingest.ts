@@ -14,12 +14,16 @@ const DAY = 24 * HOUR;
 const OVERDUE = 75 * MINUTE;
 
 /** Fetches a station's observations since the last one we have. Returns how many were new or revised. */
-export async function fetchStation(db: Db, nws: NwsClient, id: string, backfillDays = 7) {
+export async function fetchStation(db: Db, nws: NwsClient, archive: RawArchive, id: string, backfillDays = 7) {
   // Re-fetch a little overlap so late or revised observations get picked up.
   const latest = await db.latestObservation(id);
   const oldest = Date.now() - backfillDays * DAY;
   const since = new Date(latest ? Math.max(latest.getTime() - 3 * HOUR, oldest) : oldest);
-  return db.upsertObservations(id, await nws.observationsSince(id, since));
+  const { observations, skipped, bad } = await nws.observationsSince(id, since);
+  archive.append(skipped, new Date()); // so they can be looked at, and recovered if we were too strict
+  // One bad reading is a fluke, but if they all are, the API has probably changed.
+  if (bad > 0 && observations.length === 0) throw new Error(`none of its ${bad} readings made sense`);
+  return db.upsertObservations(id, observations);
 }
 
 export interface FetchOptions {
@@ -97,7 +101,7 @@ export async function keepFresh({ db, nws, archive, selection, stationList, sign
       try {
         // The API has better names than the station list, and time zones.
         if (next.isNew) await db.upsertStation(await nws.station(next.id));
-        stats.changed += await fetchStation(db, nws, next.id);
+        stats.changed += await fetchStation(db, nws, archive, next.id);
         stats.fetched++;
       } catch (e) {
         stats.failed++;
