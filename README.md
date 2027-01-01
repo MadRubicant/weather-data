@@ -170,7 +170,8 @@ pnpm test    # builds first, since some tests use the frontend in a browser
 - `src/nws.ts`: API client; responses are validated with zod.
 - `src/db/`: storage, with one file per database behind a shared interface.
 - `web/`: the new frontend, in SvelteKit. Each page is a folder in `web/src/routes/`, and
-  `web/src/theme.css` has every color and size.
+  `web/src/theme.css` has every color and size. `lib/charts/` draws the charts, with
+  [LayerChart](https://layerchart.com); nothing else uses it directly.
 - `src/frontend.ts`: serves the built frontend.
 - `src/web/index.html`: the old dashboard, until the new one replaces it.
 - `src/ingest.ts`: fetching, and keeping the data fresh.

@@ -1,11 +1,31 @@
+<script lang="ts">
+  import ChartsPage from "./ChartsPage.svelte";
+  import type { PageProps } from "./$types";
+
+  let { data }: PageProps = $props();
+</script>
+
 <svelte:head><title>Charts · Weather data</title></svelte:head>
 
 <h1>Charts</h1>
-<!-- A plain address, not resolve(): the old page isn't part of this app. -->
-<p>The charts go here. Until then, they're on <a href="/" data-sveltekit-reload>the current page</a>.</p>
+{#await data.stations}
+  <p class="note">Loading…</p>
+{:then stations}
+  {#if stations.length}
+    <ChartsPage {stations} />
+  {:else}
+    <p class="note">There are no stations yet.</p>
+  {/if}
+{:catch error}
+  <p class="error" role="alert">Couldn't load the stations: {error.message}. Reload to try again.</p>
+{/await}
 
 <style>
-  p {
+  .note {
     color: var(--text-secondary);
+  }
+
+  .error {
+    color: var(--error);
   }
 </style>
