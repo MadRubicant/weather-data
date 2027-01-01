@@ -87,15 +87,35 @@ program
 
 program
   .command("status")
-  .description("show what's in the database")
-  .action(() =>
+  .description("show how many stations there are in each state, and how recent their data is")
+  .option("--stations", "list every station, and count its observations (slow once there are many)")
+  .action(({ stations: listAll }: { stations?: true }) =>
     withDb(async (db) => {
-      const line = (id: string, name: string, n: string, first: string, last: string) =>
-        console.log(id.padEnd(6), name.slice(0, 45).padEnd(45), n.padStart(7), "", first.padEnd(20), "", last);
       const time = (d: Date | null) => (d ? isoSeconds(d) : "");
       console.log(`database: ${describeDb(globals().db)}`);
-      line("id", "name", "obs", "first", "last");
-      for (const s of await db.summary()) line(s.id, s.name, String(s.count), time(s.first), time(s.last));
+      if (listAll) {
+        const line = (id: string, name: string, n: string, first: string, last: string) =>
+          console.log(id.padEnd(6), name.slice(0, 45).padEnd(45), n.padStart(7), "", first.padEnd(20), "", last);
+        line("id", "name", "obs", "first", "last");
+        for (const s of await db.summary()) line(s.id, s.name, String(s.count), time(s.first), time(s.last));
+        return;
+      }
+      const regionOf = new Map((await db.stations()).map((s) => [s.id, s.region ?? "?"]));
+      const regions = new Map<string, { stations: number; withData: number; newest: Date | null }>();
+      for (const { id, last } of await db.dateRanges()) {
+        const region = regionOf.get(id) ?? "?";
+        const r = regions.get(region) ?? { stations: 0, withData: 0, newest: null };
+        r.stations++;
+        if (last) r.withData++;
+        if (last && (!r.newest || last > r.newest)) r.newest = last;
+        regions.set(region, r);
+      }
+      const line = (region: string, n: string, withData: string, newest: string) =>
+        console.log(region.padEnd(6), n.padStart(8), withData.padStart(9), "", newest);
+      line("region", "stations", "with data", "newest");
+      for (const [region, r] of [...regions].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        line(region, String(r.stations), String(r.withData), time(r.newest));
+      }
     }),
   );
 

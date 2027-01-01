@@ -21,7 +21,7 @@ cp .env.example .env   # then fill it in
 ```sh
 node src/main.ts find 47.6062 -122.3321   # stations near a lat/lon
 node src/main.ts fetch KSEA KBFI          # get some stations' observations, once
-node src/main.ts status                   # what's in the DB
+node src/main.ts status                   # stations per state, and how recent; --stations lists them all
 node src/main.ts serve                    # run the web server, and keep fetching
 ```
 

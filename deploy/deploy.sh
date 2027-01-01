@@ -20,6 +20,8 @@ if [[ ! -f deploy/deploy.env ]]; then
   echo "error: copy deploy/deploy.env.example to deploy/deploy.env and fill it in" >&2
   exit 1
 fi
+# Only deploy.env decides, not variables that happen to be set in your shell.
+unset DEPLOY_HOST NWS_USER_AGENT DATABASE_URL PORT FETCH_REGIONS FETCH_STATIONS
 source deploy/deploy.env
 : "${DEPLOY_HOST:?set it in deploy/deploy.env}" "${NWS_USER_AGENT:?set it in deploy/deploy.env}"
 : "${DATABASE_URL:=data/weather.db}" "${PORT:=3000}" "${FETCH_REGIONS:=}" "${FETCH_STATIONS:=}"
@@ -86,14 +88,6 @@ export PATH=$PWD/node/bin:$PATH
   pnpm=$(node -p 'require("./package.json").packageManager')
   CI=true npx --yes "$pnpm" install --prod --frozen-lockfile
 )
-
-# The service fetches for itself now, so remove the cron job that earlier versions installed.
-marker='# weather-data: hourly fetch'
-if current=$(crontab -l 2>/dev/null) && grep -qF "$marker" <<<"$current"; then
-  echo "removing the old cron job"
-  { grep -vF "$marker" <<<"$current" || true; } | crontab -
-  rm -f app/hourly.sh
-fi
 
 echo "restarting the service"
 sudo -n install -m 644 app/weather-data.service /etc/systemd/system/
