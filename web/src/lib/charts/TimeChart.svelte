@@ -19,6 +19,7 @@
 </script>
 
 <script lang="ts">
+  import "layerchart/core.css"; // first, since it sets which of LayerChart's styles win
   import { scaleTime, scaleUtc } from "d3-scale";
   import { MediaQuery } from "svelte/reactivity";
   import { Axis, Canvas, Chart, ChartClipPath, Spline, Svg } from "layerchart";
@@ -232,6 +233,8 @@
           </Svg>
           <Canvas>
             <ChartClipPath>
+              <!-- Without a fill, they're filled with black in dev: LayerChart only has the style
+                that prevents it in its SVG component, which isn't loaded then. -->
               {#each drawn as s (s.id)}
                 <Spline
                   data={s.points}
