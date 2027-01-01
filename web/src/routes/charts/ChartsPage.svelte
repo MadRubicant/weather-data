@@ -171,8 +171,8 @@
 </div>
 
 {#if zoomed}
-  <p>
-    {formatTime(zoomed.from, settings.utc)} – {formatTime(zoomed.to, settings.utc)}
+  <p class="zoom">
+    <span>{formatTime(zoomed.from, settings.utc)} – {formatTime(zoomed.to, settings.utc)}</span>
     <button type="button" onclick={() => (zoomed = null)}>Reset zoom</button>
   </p>
 {/if}
@@ -233,6 +233,31 @@
     .filters {
       position: static;
     }
+  }
+
+  /* At the bottom of the window, so that it's in reach from every chart and doesn't move them. */
+  .zoom {
+    position: fixed;
+    bottom: var(--space-3);
+    left: 50%;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: max-content;
+    max-width: calc(100vw - 2 * var(--space-3));
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--font-size-small);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    transform: translateX(-50%);
+  }
+
+  .zoom button {
+    flex: none;
   }
 
   .stations {

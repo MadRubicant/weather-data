@@ -170,29 +170,71 @@
     return from + (Math.min(width, Math.max(0, x)) / width) * (to - from);
   }
 
+  let tapped = false; // or else pointed at with a mouse
+
   function point(e: PlotEvent) {
-    const time = timeAt(e);
-    hover.time = snap(time);
+    tapped = false;
+    hover.time = snap(timeAt(e));
     hover.chart = title;
-    if (drag) drag.end = time;
   }
+
+  // Where a finger touched the chart, until it's clear what it's doing: a tap shows the tooltip,
+  // moving sideways selects, and moving up or down is for the browser, which scrolls the page.
+  let touch: { x: number; y: number; time: number; moved: boolean } | null = null;
+  const TOUCH_SLOP = 6; // pixels; browsers decide to scroll at about 10
 
   function press(e: PlotEvent) {
-    point(e);
     if (!e.isPrimary || e.button !== 0 || e.ctrlKey) return;
     e.currentTarget.setPointerCapture(e.pointerId); // to follow it outside the chart
-    drag = { start: timeAt(e), end: timeAt(e) };
+    const time = timeAt(e);
+    if (e.pointerType === "touch") {
+      leave();
+      touch = { x: e.clientX, y: e.clientY, time, moved: false };
+    } else {
+      point(e);
+      drag = { start: time, end: time };
+    }
   }
 
-  function release() {
+  function move(e: PlotEvent) {
+    if (e.pointerType !== "touch") point(e);
+    else if (touch) {
+      const [dx, dy] = [Math.abs(e.clientX - touch.x), Math.abs(e.clientY - touch.y)];
+      if (Math.max(dx, dy) < TOUCH_SLOP) return;
+      touch.moved = true;
+      // Until the browser starts to scroll, and cancels this, it can still turn sideways.
+      if (dx <= dy) return;
+      drag = { start: touch.time, end: touch.time };
+      touch = null;
+    }
+    if (drag) drag.end = timeAt(e);
+  }
+
+  function release(e: PlotEvent) {
+    if (touch && !touch.moved) {
+      point(e);
+      tapped = true;
+    }
+    touch = null;
     if (!drag) return;
     const [a, b] = [Math.min(drag.start, drag.end), Math.max(drag.start, drag.end)];
     drag = null;
     if (b - a >= MIN_ZOOM && xOf(b) - xOf(a) >= MIN_DRAG) onzoom(a, b);
   }
 
+  /** Keeps the browser from scrolling, or going back a page, while a finger is selecting. */
+  function holdTouches(plot: HTMLElement) {
+    const hold = (e: TouchEvent) => {
+      if (drag && e.cancelable) e.preventDefault();
+    };
+    // Not `ontouchmove`, which can't prevent anything.
+    plot.addEventListener("touchmove", hold, { passive: false });
+    return () => plot.removeEventListener("touchmove", hold);
+  }
+
   /** The browser has taken over the touch, to scroll the page. */
   function cancel() {
+    touch = null;
     drag = null;
     leave();
   }
@@ -222,6 +264,9 @@
   }
 </script>
 
+<!-- There's no pointer to move away after a tap, so scrolling hides its tooltip. -->
+<svelte:window onscroll={() => active && tapped && leave()} />
+
 <section>
   <h3>{title} <span class="unit">{unit}</span></h3>
   <div
@@ -236,10 +281,11 @@
     aria-valuenow={hover.time ?? to}
     aria-valuetext={summary}
     onpointerdown={press}
-    onpointermove={point}
+    onpointermove={move}
     onpointerup={release}
     onpointercancel={cancel}
     ondblclick={onreset}
+    {@attach holdTouches}
     onpointerleave={(e) => e.pointerType === "mouse" && leave()}
     onblur={leave}
     onkeydown={step}
@@ -342,6 +388,7 @@
   .plot {
     position: relative;
     touch-action: pan-y; /* swiping up and down still scrolls the page */
+    -webkit-user-select: none;
     user-select: none;
     /* Names that LayerChart uses */
     --color-surface-content: var(--text-secondary);

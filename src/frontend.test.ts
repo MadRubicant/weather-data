@@ -311,14 +311,13 @@ test("charts: says what went wrong, and can retry", async (t) => {
 });
 
 test("charts: fit a phone, where a tap shows the tooltip", async (t) => {
-  const { page, goto } = await open(t, "/next/charts?stations=KSEA,KBFI,KSFO,KOAK", { width: 360, height: 740 });
+  const { page, goto } = await open(t, "/next/charts?stations=KSEA,KBFI,KSFO,KOAK", { width: 360, height: 740, touch: true });
   await goto();
   const chart = page.getByRole("slider").first();
   const box = (await chart.boundingBox())!;
   for (const x of [60, 150, 250, 300]) {
-    await chart.dispatchEvent("pointerdown", { pointerType: "touch", clientX: box.x + x, clientY: box.y + 60 });
-    await chart.dispatchEvent("pointerup", { pointerType: "touch" });
-    await chart.dispatchEvent("pointerleave", { pointerType: "touch" });
+    await page.touchscreen.tap(box.x + x, box.y + 60);
+    await page.locator(".tooltip").waitFor();
     const tooltip = (await page.locator(".tooltip").boundingBox())!;
     assert.ok(tooltip.x >= 0 && tooltip.x + tooltip.width <= 360, `tooltip at ${x}: ${JSON.stringify(tooltip)}`);
   }
@@ -356,14 +355,17 @@ test("charts: on a phone, swiping up scrolls the page, and swiping sideways zoom
   await chart.scrollIntoViewIfNeeded();
   // Real touches, which the browser may turn into scrolling.
   const devtools = await page.context().newCDPSession(page);
-  const swipe = async (dx: number, dy: number) => {
+  const tooltips = () => page.locator(".tooltip").count();
+  /** `down` is how far it goes down before the rest. */
+  const swipe = async (dx: number, dy: number, down = 0) => {
     const box = (await chart.boundingBox())!;
     const [x, y] = [box.x + 120, box.y + 100];
     await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-    for (let i = 1; i <= 10; i++) {
-      const touchPoints = [{ x: x + (dx * i) / 10, y: y + (dy * i) / 10 }];
+    for (let i = down ? 0 : 1; i <= 10; i++) {
+      const touchPoints = [{ x: x + (dx * i) / 10, y: y + down + (dy * i) / 10 }];
       await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints });
       await page.waitForTimeout(16);
+      assert.equal(await tooltips(), 0, "no tooltip while swiping");
     }
     await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     await page.waitForTimeout(100);
@@ -378,8 +380,20 @@ test("charts: on a phone, swiping up scrolls the page, and swiping sideways zoom
   assert.equal(await page.locator(".selected").count(), 0);
 
   await chart.scrollIntoViewIfNeeded();
-  await swipe(100, 3);
+  const top = (await chart.boundingBox())!.y;
+  await swipe(100, 30);
   await reset.waitFor();
+  assert.equal(await tooltips(), 0);
+  assert.equal((await chart.boundingBox())!.y, top, "the chart stays where it was");
+  await reset.tap();
+  await swipe(100, 0, 9); // a thumb doesn't always start out sideways either
+  await reset.tap();
+
+  // A tap shows the tooltip, until the page is scrolled from anywhere.
+  await chart.tap();
+  await page.locator(".tooltip").waitFor();
+  await page.evaluate(() => scrollBy(0, -40));
+  await page.locator(".tooltip").waitFor({ state: "detached" });
 });
 
 test("charts: a taller bar doesn't hide a shorter one", async (t) => {
