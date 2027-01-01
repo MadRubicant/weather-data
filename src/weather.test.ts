@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -681,6 +682,22 @@ test("backfillDays only applies to a station with no data", async (t) => {
   await db.upsertObservations("KSEA", [observation(new Date(hoursAgo(96)).toISOString())]);
   await fetchStation(db, client, archive, "KSEA", 1); // must not skip the days in between
   for (const [i, hours] of [24, 99].entries()) assert.ok(Math.abs(starts[i]! - hoursAgo(hours)) < 5000);
+});
+
+test("sqlite: waits while another process is writing", async () => {
+  const path = join(tempDir(), "busy.db");
+  const db = new SqliteDb(path, new RawArchive(tempDir()));
+  const script = `
+    const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+    db.exec("BEGIN IMMEDIATE");
+    console.log("locked");
+    setTimeout(() => db.exec("COMMIT"), 500);`;
+  const other = spawn(process.execPath, ["-e", script, path], { stdio: ["ignore", "pipe", "inherit"] });
+  await once(other.stdout, "data");
+  await db.upsertStation(KSEA);
+  assert.equal((await db.stations()).length, 1);
+  if (other.exitCode === null) await once(other, "exit");
+  await db.close();
 });
 
 test("requests are spaced out", async (t) => {

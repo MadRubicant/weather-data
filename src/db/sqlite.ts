@@ -92,7 +92,7 @@ export class SqliteDb implements Db {
 
   constructor(path: string, archive: RawArchive) {
     this.#archive = archive;
-    this.#db = new DatabaseSync(path);
+    this.#db = new DatabaseSync(path, { timeout: 5000 }); // ms to wait if another process is writing
     this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.#migrate();
   }
