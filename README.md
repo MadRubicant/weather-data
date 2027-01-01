@@ -124,8 +124,8 @@ cp deploy/deploy.env.example deploy/deploy.env   # then fill it in
 deploy/deploy.sh
 ```
 
-Copies the code to `~/weather-data` on the server over SSH, installs a private copy of
-Node there, and runs `serve` as a systemd service, which starts on boot and restarts if it
+Builds the frontend, runs the checks and tests, copies the code to `~/weather-data` on the
+server over SSH, installs a private copy of Node there, and runs `serve` as a systemd service, which starts on boot and restarts if it
 crashes. It's safe to re-run after any change, and never replaces the server's database.
 
 ### Setting up a new server
