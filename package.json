@@ -14,7 +14,7 @@
     "dev:web": "pnpm --filter ./web dev",
     "build": "pnpm --filter ./web build",
     "check": "tsc && pnpm --filter ./web check",
-    "test": "pnpm build && node --test \"src/**/*.test.ts\"",
+    "test": "pnpm build && node --test \"src/**/*.test.ts\" \"web/src/**/*.test.ts\"",
     "setup:browser": "playwright install --with-deps --only-shell chromium"
   },
   "dependencies": {
